@@ -28,6 +28,9 @@ use common::segments::SegmentRegistry;
 
 use crate::no_trains::{StationGazetteer, TrackNeighbours, closed_section};
 use crate::queries::LoadedIncident;
+use crate::sample_filter::{
+    RuleOutcome, SampleRelevance, SampleRule, ShadowTally, pattern_touches,
+};
 
 /// Merges DB-stored custom lines into the static catalogue, converting
 /// each into a `LineDefinition` (see `common::CustomLine`'s `From` impl) so
@@ -128,6 +131,7 @@ pub(crate) fn aggregate(
     registry: &SegmentRegistry,
     defaults: &Defaults,
     station_names: &StationGazetteer,
+    relevance: &SampleRelevance,
 ) -> HashMap<String, LineStatusReport> {
     aggregate_at(
         lines,
@@ -136,14 +140,21 @@ pub(crate) fn aggregate(
         registry,
         defaults,
         station_names,
+        relevance,
         Utc::now(),
     )
 }
 
+/// `relevance` picks which board departures count for a line
+/// (`crate::sample_filter`): its status rule feeds Layer 2, and in `shadow`
+/// and `touches` each line the `touches` rule applies to is also evaluated
+/// under both rules and the difference recorded. The comparison never
+/// changes a report.
 #[expect(
     clippy::format_push_string,
     clippy::unwrap_used,
-    reason = "short strings off the hot path; format! reads clearer; reports holds an entry for every configured line, inserted above"
+    clippy::too_many_arguments,
+    reason = "short strings off the hot path; format! reads clearer; reports holds an entry for every configured line, inserted above; each argument is one independent input of the pass"
 )]
 pub(crate) fn aggregate_at(
     lines: &HashMap<String, LineDefinition>,
@@ -152,6 +163,7 @@ pub(crate) fn aggregate_at(
     registry: &SegmentRegistry,
     defaults: &Defaults,
     station_names: &StationGazetteer,
+    relevance: &SampleRelevance,
     now: DateTime<Utc>,
 ) -> HashMap<String, LineStatusReport> {
     let mut reports: HashMap<String, LineStatusReport> = lines
@@ -199,15 +211,26 @@ pub(crate) fn aggregate_at(
     // stays exactly as published. When a line has no status in effect at
     // all, live samples that show disruption get their own LDBWS-inferred
     // status beside the notice, as they would on a line with no incident.
+    let rule = relevance.status_rule();
+    let mut tally = ShadowTally::default();
     for line in lines.values() {
+        if let Some(comparison) = relevance.comparison_rule()
+            && relevance.compares(&line.id)
+        {
+            tally.add(
+                &line.id,
+                rule_outcome(line, samples, defaults, SampleRule::Legacy),
+                rule_outcome(line, samples, defaults, comparison),
+            );
+        }
         let report = reports.get_mut(&line.id).unwrap();
         if report.statuses.is_empty() {
             report
                 .statuses
-                .push(infer_from_samples(line, samples, defaults));
+                .push(infer_from_samples(line, samples, defaults, rule));
             continue;
         }
-        let availability = compute_sample_availability(line, samples, defaults);
+        let availability = compute_sample_availability(line, samples, defaults, rule);
         for status in &mut report.statuses {
             status.sample_availability = availability.clone();
         }
@@ -227,14 +250,34 @@ pub(crate) fn aggregate_at(
             }
         }
         if !any_in_effect {
-            let inferred = infer_from_samples(line, samples, defaults);
+            let inferred = infer_from_samples(line, samples, defaults, rule);
             if severity_rank(inferred.severity) > severity_rank(Severity::GoodService) {
                 report.statuses.push(inferred);
             }
         }
     }
+    if relevance.comparison_rule().is_some() {
+        relevance.record(&tally);
+    }
 
     reports
+}
+
+/// What `rule` gives `line` this cycle, for the `shadow` comparison: the
+/// relevant departures, whether they reach `min_sample_size`, and the
+/// LDBWS-inferred severity (what the line would show with no incident).
+pub(crate) fn rule_outcome(
+    line: &LineDefinition,
+    samples: &HashMap<String, StationSample>,
+    defaults: &Defaults,
+    rule: SampleRule<'_>,
+) -> RuleOutcome {
+    let status = infer_from_samples(line, samples, defaults, rule);
+    RuleOutcome {
+        relevant: relevant_departures(line, samples, rule).len(),
+        usable: matches!(status.sample_availability, SampleAvailability::Available(_)),
+        severity: status.severity,
+    }
 }
 
 /// How far ahead a dated (non-strike) period is announced as upcoming.
@@ -1475,7 +1518,8 @@ pub(crate) fn drop_stale_samples(
 /// `avg_delay_minutes` is averaged over non-cancelled ("running") sampled
 /// departures only.
 /// Departures at `line`'s configured `sample_stations` that belong to
-/// `line` (operator/destination/headcode filtered via `belongs_to_line`).
+/// `line` under `rule` (operator/destination/headcode filtered via
+/// `belongs_to_line`, plus the `touches` clause, `belongs_under`).
 /// Extracted so this exact filtering definition has one place, not several:
 /// shared by `compute_sample_stats`, `infer_from_samples`'s "most cited
 /// reason" pass, and (`pub(crate)`) `dedup::dedup_new_sample_stats`, which
@@ -1484,12 +1528,14 @@ pub(crate) fn drop_stale_samples(
 pub(crate) fn relevant_departures<'a>(
     line: &LineDefinition,
     samples: &'a HashMap<String, StationSample>,
+    rule: SampleRule<'_>,
 ) -> Vec<&'a StationDeparture> {
     line.sample_stations
         .iter()
-        .filter_map(|crs| samples.get(crs))
-        .flat_map(|sample| sample.departures.iter())
-        .filter(|dep| belongs_to_line(dep, line))
+        .filter_map(|crs| samples.get(crs).map(|sample| (crs.as_str(), sample)))
+        .flat_map(|(crs, sample)| sample.departures.iter().map(move |dep| (crs, dep)))
+        .filter(|(crs, dep)| belongs_under(dep, crs, line, rule))
+        .map(|(_, dep)| dep)
         .collect()
 }
 
@@ -1530,6 +1576,7 @@ fn compute_sample_availability(
     line: &LineDefinition,
     samples: &HashMap<String, StationSample>,
     defaults: &Defaults,
+    rule: SampleRule<'_>,
 ) -> SampleAvailability {
     let thresholds = thresholds_for(defaults, &line.severity_overrides);
     let has_any_row = line
@@ -1540,7 +1587,7 @@ fn compute_sample_availability(
         return SampleAvailability::NoCoverage;
     }
 
-    let relevant = relevant_departures(line, samples);
+    let relevant = relevant_departures(line, samples, rule);
     if (relevant.len() as i64) < thresholds.min_sample_size {
         return SampleAvailability::BelowThreshold {
             observed: relevant.len(),
@@ -1560,8 +1607,9 @@ fn infer_from_samples(
     line: &LineDefinition,
     samples: &HashMap<String, StationSample>,
     defaults: &Defaults,
+    rule: SampleRule<'_>,
 ) -> LineStatus {
-    let availability = compute_sample_availability(line, samples, defaults);
+    let availability = compute_sample_availability(line, samples, defaults, rule);
     let Some(stats) = availability.sample_stats() else {
         // NoCoverage or BelowThreshold: severity is unchanged (still
         // GoodService, same as today's `.unwrap_or_else(good_service)`
@@ -1600,7 +1648,7 @@ fn infer_from_samples(
     // raw departures, so the "most cited reason" text below re-derives its
     // own small filtered view via the shared `relevant_departures` helper.
     // Cheap: a handful of departures per line per cycle.
-    let relevant = relevant_departures(line, samples);
+    let relevant = relevant_departures(line, samples, rule);
     let reasons: Vec<&str> = relevant
         .iter()
         .filter_map(|d| d.delay_reason.as_deref().or(d.cancel_reason.as_deref()))
@@ -1656,13 +1704,34 @@ fn infer_from_samples(
     }
 }
 
-/// Operator filter is mandatory; destination-CRS/headcode-prefix filters
-/// are optional narrowing, used at shared-trunk sample stations.
+/// Whether `dep`, on `board_crs`'s board, counts for `line` under `rule`.
 ///
-/// `headcode_prefixes` only narrows a departure that carries a headcode.
-/// poller-ldbws reads the public `GetDepBoardWithDetails` board, which has
-/// no headcode, so every sampled departure has `headcode: None`; rejecting
-/// those would leave a line that sets prefixes with no samples at all.
+/// `Legacy` is [`belongs_to_line`], exactly. `Touches` keeps everything
+/// that keeps, and adds a departure of one of the line's operators (that
+/// passes the same headcode check) whose pattern touches the line's
+/// distinguishing stations (`sample_filter::pattern_touches`), for the lines
+/// the rule applies to. So it never drops a departure the legacy rule
+/// keeps: `legacy || (operator && headcode && touches)` is the rule
+/// "operator AND (destination in filter OR touches) AND headcode".
+fn belongs_under(
+    dep: &StationDeparture,
+    board_crs: &str,
+    line: &LineDefinition,
+    rule: SampleRule<'_>,
+) -> bool {
+    if belongs_to_line(dep, line) {
+        return true;
+    }
+    rule.touch_set(&line.id).is_some_and(|set| {
+        line.operators.contains(&dep.operator)
+            && headcode_matches(dep, line)
+            && pattern_touches(dep, board_crs, set)
+    })
+}
+
+/// Operator filter is mandatory; destination-CRS/headcode-prefix filters
+/// are optional narrowing, used at shared-trunk sample stations. The legacy
+/// rule (`SAMPLE_FILTER_MODE=legacy`).
 fn belongs_to_line(dep: &StationDeparture, line: &LineDefinition) -> bool {
     if !line.operators.contains(&dep.operator) {
         return false;
@@ -1672,16 +1741,25 @@ fn belongs_to_line(dep: &StationDeparture, line: &LineDefinition) -> bool {
     {
         return false;
     }
-    if let Some(headcode) = &dep.headcode
-        && !line.headcode_prefixes.is_empty()
-        && !line
+    headcode_matches(dep, line)
+}
+
+/// The headcode-prefix narrowing: no prefixes, no headcode, or a headcode
+/// starting with one of the prefixes.
+///
+/// `headcode_prefixes` only narrows a departure that carries a headcode.
+/// poller-ldbws reads the public `GetDepBoardWithDetails` board, which has
+/// no headcode, so every sampled departure has `headcode: None`; rejecting
+/// those would leave a line that sets prefixes with no samples at all.
+fn headcode_matches(dep: &StationDeparture, line: &LineDefinition) -> bool {
+    let Some(headcode) = &dep.headcode else {
+        return true;
+    };
+    line.headcode_prefixes.is_empty()
+        || line
             .headcode_prefixes
             .iter()
             .any(|p| headcode.starts_with(p.as_str()))
-    {
-        return false;
-    }
-    true
 }
 
 /// Bundles `classify`'s rate/count inputs so the function itself stays
@@ -2046,6 +2124,66 @@ fn most_common<'a>(items: &[&'a str]) -> Option<&'a str> {
 )]
 mod tests {
     use super::*;
+
+    // The legacy-rule forms of the sample-filtered entry points. Most tests
+    // here predate `SAMPLE_FILTER_MODE` and are about `legacy`, its default;
+    // the tests of the other modes call the `super::` functions directly.
+
+    fn aggregate(
+        lines: &HashMap<String, LineDefinition>,
+        incidents: &[LoadedIncident],
+        samples: &HashMap<String, StationSample>,
+        registry: &SegmentRegistry,
+        defaults: &Defaults,
+        station_names: &StationGazetteer,
+    ) -> HashMap<String, LineStatusReport> {
+        super::aggregate(
+            lines,
+            incidents,
+            samples,
+            registry,
+            defaults,
+            station_names,
+            &SampleRelevance::default(),
+        )
+    }
+
+    fn aggregate_at(
+        lines: &HashMap<String, LineDefinition>,
+        incidents: &[LoadedIncident],
+        samples: &HashMap<String, StationSample>,
+        registry: &SegmentRegistry,
+        defaults: &Defaults,
+        station_names: &StationGazetteer,
+        now: DateTime<Utc>,
+    ) -> HashMap<String, LineStatusReport> {
+        super::aggregate_at(
+            lines,
+            incidents,
+            samples,
+            registry,
+            defaults,
+            station_names,
+            &SampleRelevance::default(),
+            now,
+        )
+    }
+
+    fn infer_from_samples(
+        line: &LineDefinition,
+        samples: &HashMap<String, StationSample>,
+        defaults: &Defaults,
+    ) -> LineStatus {
+        super::infer_from_samples(line, samples, defaults, SampleRule::Legacy)
+    }
+
+    fn compute_sample_availability(
+        line: &LineDefinition,
+        samples: &HashMap<String, StationSample>,
+        defaults: &Defaults,
+    ) -> SampleAvailability {
+        super::compute_sample_availability(line, samples, defaults, SampleRule::Legacy)
+    }
 
     fn load_all_lines() -> HashMap<String, LineDefinition> {
         ds_lines::embedded()
@@ -2882,6 +3020,7 @@ mod tests {
             alton,
             &samples,
             &defaults,
+            SampleRule::Legacy,
         );
         assert!(
             deduped.is_none(),
@@ -6489,6 +6628,578 @@ mod tests {
             now - Duration::hours(1),
         );
         assert!(with_kb(&run(nowhere, now)).len() > 30);
+    }
+
+    // --- SAMPLE_FILTER_MODE (crate::sample_filter, DS-638) ---
+
+    use crate::sample_filter::{Direction, SampleFilterMode};
+
+    fn catalogue() -> Vec<LineDefinition> {
+        ds_lines::embedded()
+            .expect("the embedded catalogue loads")
+            .0
+    }
+
+    /// A departure of `operator` bound for `destination`, calling at
+    /// `calls` after the board station.
+    fn board_departure(operator: &str, destination: &str, calls: &[&str]) -> StationDeparture {
+        StationDeparture {
+            operator: operator.to_string(),
+            calling_points: calls
+                .iter()
+                .map(|crs| common::BoardCallingPoint {
+                    crs: (*crs).to_string(),
+                    location_name: None,
+                    st: None,
+                    et: None,
+                    at: None,
+                    is_cancelled: false,
+                })
+                .collect(),
+            ..departure(destination, 0, false)
+        }
+    }
+
+    /// The legacy rule as it stood before `SAMPLE_FILTER_MODE` (with
+    /// DS-804's headcode fix), copied verbatim, so `legacy` is checked
+    /// against the old code rather than against itself.
+    fn reference_belongs_to_line(dep: &StationDeparture, line: &LineDefinition) -> bool {
+        if !line.operators.contains(&dep.operator) {
+            return false;
+        }
+        if !line.destination_crs_filter.is_empty()
+            && !line.destination_crs_filter.contains(&dep.destination_crs)
+        {
+            return false;
+        }
+        if let Some(headcode) = &dep.headcode
+            && !line.headcode_prefixes.is_empty()
+            && !line
+                .headcode_prefixes
+                .iter()
+                .any(|p| headcode.starts_with(p.as_str()))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// `(line, board station, departure, legacy keeps it, touches keeps it)`
+    /// in real shapes from the line-filter research (Wed 25 Nov 2026 CIF).
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of cases, one row per departure shape"
+    )]
+    fn the_touches_rule_admits_the_research_cases() {
+        let lines = load_all_lines();
+        let relevance = SampleRelevance::new(SampleFilterMode::Touches, &catalogue());
+        let touches = relevance.status_rule();
+        let cases: &[(&str, &str, StationDeparture, bool, bool)] = &[
+            // Rhymney: the RHY sample admitted nothing (its trains run on
+            // to BGN, BYI or PEN); now the board station is the line's own.
+            (
+                "tfw-valley-rhymney",
+                "RHY",
+                board_departure(
+                    "AW",
+                    "BGN",
+                    &["BGD", "CPH", "LLS", "HHL", "CDQ", "CDF", "BGN"],
+                ),
+                false,
+                true,
+            ),
+            // A short working to BGD at Queen Street, by its later calls.
+            (
+                "tfw-valley-rhymney",
+                "CDQ",
+                board_departure("AW", "BGD", &["HHL", "LLS", "CPH", "BGD"]),
+                false,
+                true,
+            ),
+            (
+                "tfw-valley-rhymney",
+                "CDQ",
+                board_departure("AW", "RHY", &["HHL", "LLS", "CPH", "BGD", "RHY"]),
+                true,
+                true,
+            ),
+            // Other Valley lines' trains at Queen Street stay out.
+            (
+                "tfw-valley-rhymney",
+                "CDQ",
+                board_departure("AW", "COY", &["HLL", "TGS", "COY"]),
+                false,
+                false,
+            ),
+            (
+                "tfw-valley-rhymney",
+                "CDQ",
+                board_departure("AW", "CDB", &["CDB"]),
+                false,
+                false,
+            ),
+            // Southbound Rhymney trains at CDQ need the origin, which the
+            // board does not carry yet: still missed.
+            (
+                "tfw-valley-rhymney",
+                "CDQ",
+                board_departure("AW", "PEN", &["CDF", "GTN", "PEN"]),
+                false,
+                false,
+            ),
+            (
+                "tfw-valley-rhymney",
+                "CDQ",
+                board_departure("GW", "RHY", &["RHY"]),
+                false,
+                false,
+            ),
+            // Coryton: COY's own board (every train goes to PEN).
+            (
+                "tfw-coryton-line",
+                "COY",
+                board_departure(
+                    "AW",
+                    "PEN",
+                    &["WHT", "RHI", "BCG", "TGS", "HLL", "CDQ", "CDF", "PEN"],
+                ),
+                false,
+                true,
+            ),
+            (
+                "tfw-coryton-line",
+                "CDQ",
+                board_departure("AW", "COY", &["HLL", "TGS", "BCG", "RHI", "WHT", "COY"]),
+                true,
+                true,
+            ),
+            (
+                "tfw-coryton-line",
+                "CDQ",
+                board_departure("AW", "RHY", &["HHL", "LLS", "RHY"]),
+                false,
+                false,
+            ),
+            // Vale of Glamorgan: Barry Island trains at Central.
+            (
+                "tfw-vale-of-glamorgan",
+                "CDF",
+                board_departure(
+                    "AW",
+                    "BRY",
+                    &["GTN", "CGN", "EBK", "DNS", "CAD", "BYD", "BRY"],
+                ),
+                false,
+                true,
+            ),
+            (
+                "tfw-vale-of-glamorgan",
+                "CDF",
+                board_departure("AW", "MER", &["CDQ", "PPD", "MER"]),
+                false,
+                false,
+            ),
+            (
+                "tfw-vale-of-glamorgan",
+                "CDF",
+                board_departure("AW", "PEN", &["GTN", "PEN"]),
+                true,
+                true,
+            ),
+            // Merthyr: MER's own board, and a Rhondda train at CDQ.
+            (
+                "tfw-valley-merthyr",
+                "MER",
+                board_departure(
+                    "AW",
+                    "BRY",
+                    &["PTB", "TRD", "QYD", "PPD", "CDQ", "CDF", "BRY"],
+                ),
+                false,
+                true,
+            ),
+            (
+                "tfw-valley-merthyr",
+                "CDQ",
+                board_departure("AW", "ABA", &["PPD", "MTA", "ABA"]),
+                true,
+                true,
+            ),
+            (
+                "tfw-valley-merthyr",
+                "CDQ",
+                board_departure(
+                    "AW",
+                    "TRB",
+                    &["LLN", "RDR", "TAF", "TRF", "PPD", "DMG", "TRB"],
+                ),
+                false,
+                false,
+            ),
+            // Cardiff Bay: its own board.
+            (
+                "tfw-cardiff-bay-line",
+                "CDB",
+                board_departure("AW", "CDQ", &["CDQ"]),
+                false,
+                true,
+            ),
+            (
+                "tfw-cardiff-bay-line",
+                "CDQ",
+                board_departure("AW", "CDB", &["CDB"]),
+                true,
+                true,
+            ),
+            (
+                "tfw-cardiff-bay-line",
+                "CDQ",
+                board_departure("AW", "RHY", &["HHL", "RHY"]),
+                false,
+                false,
+            ),
+            // Windsor branch: every WNC train goes to SLO.
+            (
+                "gwr-windsor-branch",
+                "WNC",
+                board_departure("GW", "SLO", &["SLO"]),
+                false,
+                true,
+            ),
+            (
+                "gwr-windsor-branch",
+                "WNC",
+                board_departure("SW", "WAT", &["DAT", "WAT"]),
+                false,
+                false,
+            ),
+            // Lincoln: LCN's own board, London-bound.
+            (
+                "lner-lincoln",
+                "LCN",
+                board_departure("GR", "KGX", &["NNG", "GRA", "PBO", "SVG", "KGX"]),
+                false,
+                true,
+            ),
+            // New Guildford: the legacy clause keeps a GLD train past the
+            // exclusive section; the London-bound ones now count too.
+            (
+                "swr-new-guildford",
+                "HSY",
+                board_departure("SW", "GLD", &["CLA", "LRD", "GLD"]),
+                true,
+                true,
+            ),
+            (
+                "swr-new-guildford",
+                "HSY",
+                board_departure(
+                    "SW",
+                    "WAT",
+                    &[
+                        "EFF", "CSD", "OXS", "CLG", "HYW", "SUR", "WIM", "CLJ", "WAT",
+                    ],
+                ),
+                false,
+                true,
+            ),
+            // An unfiltered trunk is unchanged.
+            (
+                "lner-ecml",
+                "KGX",
+                board_departure("GR", "EDB", &["YRK", "NCL", "EDB"]),
+                true,
+                true,
+            ),
+        ];
+        for (line_id, board, dep, legacy, admitted) in cases {
+            let line = &lines[*line_id];
+            assert_eq!(
+                belongs_under(dep, board, line, SampleRule::Legacy),
+                *legacy,
+                "legacy: {line_id} at {board}, bound for {}",
+                dep.destination_crs
+            );
+            assert_eq!(
+                belongs_under(dep, board, line, touches),
+                *admitted,
+                "touches: {line_id} at {board}, bound for {}",
+                dep.destination_crs
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_without_distinguishing_stations_keeps_the_legacy_rule() {
+        let lines = load_all_lines();
+        let relevance = SampleRelevance::new(SampleFilterMode::Touches, &catalogue());
+        let touches = relevance.status_rule();
+        // gwr-main-line: every station is another GW line's too.
+        assert!(touches.touch_set("gwr-main-line").is_none());
+        let up = board_departure("GW", "PAD", &["SWI", "DID", "RDG", "PAD"]);
+        assert!(!belongs_under(&up, "CPM", &lines["gwr-main-line"], touches));
+        // The operator-wide line and unfiltered lines are left alone too.
+        assert!(touches.touch_set("northern").is_none());
+        assert!(touches.touch_set("lner-ecml").is_none());
+        assert!(touches.touch_set("tfw-valley-rhymney").is_some());
+        // Not vacuous: most filtered lines take part.
+        assert!(relevance.touch_line_count() > 100);
+    }
+
+    #[test]
+    fn the_touches_rule_keeps_the_headcode_narrowing() {
+        let lines = load_all_lines();
+        let relevance = SampleRelevance::new(SampleFilterMode::Touches, &catalogue());
+        let mut windsor = lines["gwr-windsor-branch"].clone();
+        windsor.headcode_prefixes = vec!["2".to_string()];
+        let rule = relevance.status_rule();
+        let other = StationDeparture {
+            headcode: Some("1P23".to_string()),
+            ..board_departure("GW", "SLO", &["SLO"])
+        };
+        assert!(!belongs_under(&other, "WNC", &windsor, rule));
+        let matching = StationDeparture {
+            headcode: Some("2C45".to_string()),
+            ..other.clone()
+        };
+        assert!(belongs_under(&matching, "WNC", &windsor, rule));
+        // No headcode (every board row today): the prefixes do not narrow.
+        let none = StationDeparture {
+            headcode: None,
+            ..other
+        };
+        assert!(belongs_under(&none, "WNC", &windsor, rule));
+    }
+
+    /// Every catalogue line, at each of its sample stations, over a table
+    /// of departures: `legacy` matches the pre-change code exactly, and
+    /// `touches` keeps everything `legacy` keeps.
+    #[test]
+    fn legacy_is_unchanged_and_touches_only_ever_adds() {
+        let catalogue = catalogue();
+        let legacy = SampleRelevance::new(SampleFilterMode::Legacy, &catalogue);
+        let touches = SampleRelevance::new(SampleFilterMode::Touches, &catalogue);
+        let (mut kept, mut added) = (0usize, 0usize);
+        for line in &catalogue {
+            let crs: Vec<&str> = line.stations.iter().map(|s| s.crs.as_str()).collect();
+            let reversed: Vec<&str> = crs.iter().rev().copied().collect();
+            let mut destinations: Vec<&str> = line
+                .destination_crs_filter
+                .iter()
+                .map(String::as_str)
+                .collect();
+            destinations.extend([crs[0], crs[crs.len() - 1], "ZZZ"]);
+            let mut operators: Vec<&str> = line.operators.iter().map(String::as_str).collect();
+            operators.push("ZZ");
+            for board in &line.sample_stations {
+                for operator in &operators {
+                    for destination in &destinations {
+                        for calls in [&[][..], &crs[..], &reversed[..], &["ZZZ"][..]] {
+                            let dep = board_departure(operator, destination, calls);
+                            let old = reference_belongs_to_line(&dep, line);
+                            assert_eq!(
+                                belongs_under(&dep, board, line, legacy.status_rule()),
+                                old,
+                                "legacy changed for {} at {board}",
+                                line.id
+                            );
+                            let new = belongs_under(&dep, board, line, touches.status_rule());
+                            assert!(
+                                new || !old,
+                                "touches dropped a departure legacy keeps: {} at {board}",
+                                line.id
+                            );
+                            kept += usize::from(old);
+                            added += usize::from(new && !old);
+                            if touches.status_rule().touch_set(&line.id).is_none() {
+                                assert_eq!(new, old, "{} has no touch set", line.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(kept > 0 && added > 0, "kept {kept}, added {added}");
+    }
+
+    fn sample(crs: &str, departures: Vec<StationDeparture>) -> (String, StationSample) {
+        (
+            crs.to_string(),
+            StationSample {
+                crs: crs.to_string(),
+                polled_at: Utc::now(),
+                departures,
+            },
+        )
+    }
+
+    /// Boards on which the touches rule sees disruption the legacy rule
+    /// cannot: four Windsor branch trains, three cancelled, at WNC, and four
+    /// late Rhymney trains at RHY (all bound away from the filter's CRS),
+    /// plus an on-time train at CDQ the legacy rule does count.
+    fn shadow_boards() -> HashMap<String, StationSample> {
+        let cancelled = |dest: &str, calls: &[&str]| StationDeparture {
+            is_cancelled: true,
+            cancel_reason: Some("a fault on this train".to_string()),
+            ..board_departure("GW", dest, calls)
+        };
+        let late = |dest: &str, calls: &[&str]| StationDeparture {
+            delay_minutes: 25,
+            estimated: "10:25".to_string(),
+            delay_reason: Some("a signalling problem".to_string()),
+            ..board_departure("AW", dest, calls)
+        };
+        HashMap::from([
+            sample(
+                "WNC",
+                vec![
+                    cancelled("SLO", &["SLO"]),
+                    cancelled("SLO", &["SLO"]),
+                    cancelled("SLO", &["SLO"]),
+                    board_departure("GW", "SLO", &["SLO"]),
+                ],
+            ),
+            sample(
+                "RHY",
+                vec![
+                    late("BGN", &["BGD", "CDQ", "CDF", "BGN"]),
+                    late("BYI", &["BGD", "CDQ", "CDF", "BYI"]),
+                    late("PEN", &["BGD", "CDQ", "CDF", "PEN"]),
+                    late("BGN", &["BGD", "CDQ", "CDF", "BGN"]),
+                ],
+            ),
+            sample("CDQ", vec![board_departure("AW", "RHY", &["HHL", "RHY"])]),
+        ])
+    }
+
+    /// Statuses as JSON with the per-call `validity.from_date` (`Utc::now()`
+    /// in `infer_from_samples`) removed, sorted by line id.
+    fn normalised(reports: &HashMap<String, LineStatusReport>) -> Vec<(String, serde_json::Value)> {
+        let mut out: Vec<(String, serde_json::Value)> = reports
+            .iter()
+            .map(|(id, report)| {
+                let mut statuses = serde_json::to_value(&report.statuses).unwrap();
+                for status in statuses.as_array_mut().unwrap() {
+                    if let Some(validity) =
+                        status.get_mut("validity").and_then(|v| v.as_object_mut())
+                    {
+                        validity.remove("from_date");
+                    }
+                }
+                (id.clone(), statuses)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn aggregate_in(
+        mode: SampleFilterMode,
+        samples: &HashMap<String, StationSample>,
+    ) -> HashMap<String, LineStatusReport> {
+        let lines = load_all_lines();
+        let registry = SegmentRegistry::new(&lines);
+        super::aggregate_at(
+            &lines,
+            &[],
+            samples,
+            &registry,
+            &Defaults::default(),
+            &StationGazetteer::default(),
+            &SampleRelevance::new(mode, &catalogue()),
+            Utc::now(),
+        )
+    }
+
+    #[test]
+    fn shadow_publishes_exactly_the_legacy_statuses() {
+        let samples = shadow_boards();
+        let reference = aggregate(
+            &load_all_lines(),
+            &[],
+            &samples,
+            &SegmentRegistry::new(&load_all_lines()),
+            &Defaults::default(),
+            &StationGazetteer::default(),
+        );
+        let legacy = aggregate_in(SampleFilterMode::Legacy, &samples);
+        let shadow = aggregate_in(SampleFilterMode::Shadow, &samples);
+        assert_eq!(normalised(&legacy), normalised(&reference));
+        assert_eq!(normalised(&shadow), normalised(&reference));
+        // ...while `touches` really does change them on these boards.
+        let touches = aggregate_in(SampleFilterMode::Touches, &samples);
+        assert_ne!(normalised(&touches), normalised(&reference));
+        for line_id in ["gwr-windsor-branch", "tfw-valley-rhymney"] {
+            assert_eq!(
+                reference[line_id].worst_severity(),
+                Severity::GoodService,
+                "{line_id}"
+            );
+            assert!(
+                severity_rank(touches[line_id].worst_severity())
+                    > severity_rank(Severity::GoodService),
+                "{line_id} under touches: {:?}",
+                touches[line_id].worst_severity()
+            );
+        }
+    }
+
+    #[test]
+    fn rhymney_goes_from_below_threshold_to_available() {
+        let lines = load_all_lines();
+        let rhymney = &lines["tfw-valley-rhymney"];
+        let samples = shadow_boards();
+        let defaults = Defaults::default();
+        let relevance = SampleRelevance::new(SampleFilterMode::Touches, &catalogue());
+        assert!(matches!(
+            compute_sample_availability(rhymney, &samples, &defaults),
+            SampleAvailability::BelowThreshold { observed: 1, .. }
+        ));
+        let SampleAvailability::Available(stats) = super::compute_sample_availability(
+            rhymney,
+            &samples,
+            &defaults,
+            relevance.status_rule(),
+        ) else {
+            panic!("rhymney should be available under touches");
+        };
+        assert_eq!(stats.total, 5);
+        assert_eq!(stats.delayed, 4);
+    }
+
+    #[test]
+    fn the_shadow_comparison_counts_both_rules_and_the_direction() {
+        let lines = load_all_lines();
+        let samples = shadow_boards();
+        let defaults = Defaults::default();
+        let relevance = SampleRelevance::new(SampleFilterMode::Shadow, &catalogue());
+        let comparison = relevance.comparison_rule().expect("shadow compares");
+        let windsor = &lines["gwr-windsor-branch"];
+        let legacy = rule_outcome(windsor, &samples, &defaults, SampleRule::Legacy);
+        let touches = rule_outcome(windsor, &samples, &defaults, comparison);
+        assert_eq!((legacy.relevant, legacy.usable), (0, false));
+        assert_eq!(legacy.severity, Severity::GoodService);
+        assert_eq!((touches.relevant, touches.usable), (4, true));
+        assert_eq!(
+            Direction::between(legacy.severity, touches.severity),
+            Some(Direction::NewWorse)
+        );
+        // The dedup stats follow the status rule: legacy in shadow.
+        let mut ledger = crate::dedup::SeenServiceLedger::new();
+        let today = Utc::now().date_naive();
+        assert!(
+            crate::dedup::dedup_new_sample_stats(
+                &mut ledger,
+                &windsor.id,
+                today,
+                windsor,
+                &samples,
+                &defaults,
+                relevance.status_rule(),
+            )
+            .is_none()
+        );
     }
 }
 
