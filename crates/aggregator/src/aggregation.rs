@@ -1658,6 +1658,11 @@ fn infer_from_samples(
 
 /// Operator filter is mandatory; destination-CRS/headcode-prefix filters
 /// are optional narrowing, used at shared-trunk sample stations.
+///
+/// `headcode_prefixes` only narrows a departure that carries a headcode.
+/// poller-ldbws reads the public `GetDepBoardWithDetails` board, which has
+/// no headcode, so every sampled departure has `headcode: None`; rejecting
+/// those would leave a line that sets prefixes with no samples at all.
 fn belongs_to_line(dep: &StationDeparture, line: &LineDefinition) -> bool {
     if !line.operators.contains(&dep.operator) {
         return false;
@@ -1667,17 +1672,14 @@ fn belongs_to_line(dep: &StationDeparture, line: &LineDefinition) -> bool {
     {
         return false;
     }
-    if !line.headcode_prefixes.is_empty() {
-        let Some(headcode) = &dep.headcode else {
-            return false;
-        };
-        if !line
+    if let Some(headcode) = &dep.headcode
+        && !line.headcode_prefixes.is_empty()
+        && !line
             .headcode_prefixes
             .iter()
             .any(|p| headcode.starts_with(p.as_str()))
-        {
-            return false;
-        }
+    {
+        return false;
     }
     true
 }
@@ -2682,6 +2684,28 @@ mod tests {
         };
         assert!(belongs_to_line(&matching, alton));
         assert!(!belongs_to_line(&wrong_destination, alton));
+    }
+
+    #[test]
+    fn belongs_to_line_ignores_headcode_prefixes_without_a_headcode() {
+        // Sampled departures never carry a headcode (the public LDBWS board
+        // has none), so prefixes must not reject them all.
+        let lines = load_all_lines();
+        let mut alton = lines["swr-alton"].clone();
+        alton.headcode_prefixes = vec!["1P".to_string()];
+        let no_headcode = departure("AON", 0, false);
+        assert!(belongs_to_line(&no_headcode, &alton));
+
+        let matching = StationDeparture {
+            headcode: Some("1P23".to_string()),
+            ..no_headcode.clone()
+        };
+        let other = StationDeparture {
+            headcode: Some("2C45".to_string()),
+            ..no_headcode
+        };
+        assert!(belongs_to_line(&matching, &alton));
+        assert!(!belongs_to_line(&other, &alton));
     }
 
     #[test]
