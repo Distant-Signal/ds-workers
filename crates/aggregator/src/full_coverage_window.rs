@@ -722,6 +722,7 @@ mod tests {
 
     fn line(id: &str, enabled: bool) -> LineDefinition {
         LineDefinition {
+            opens: None,
             id: id.to_string(),
             name: id.to_string(),
             mode: "national-rail".to_string(),

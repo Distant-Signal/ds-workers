@@ -19,7 +19,8 @@ use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use common::{
     AffectedRoute, CustomLine, DataQuality, Defaults, Disruption, FullCoverageAvailability,
     IncidentMessage, LineDefinition, LineStatus, LineStatusReport, SampleAvailability, SampleStats,
-    Severity, StationDeparture, StationSample, ValidityPeriod, severity_rank, thresholds_for,
+    ServiceMode, Severity, StationDeparture, StationSample, ValidityPeriod, severity_rank,
+    thresholds_for,
 };
 use serde::Deserialize;
 
@@ -1511,6 +1512,84 @@ pub(crate) fn drop_stale_samples(
     dropped
 }
 
+/// Takes bus and ferry departures out of the in-memory station samples
+/// before anything reads them, and returns how many it removed per mode
+/// (`bus`, `ferry`, `other`).
+///
+/// A `StationDeparture` with `mode: Some(..)` is a replacement bus or a
+/// ferry on a board, not a train. A line's delay, cancellation and skip
+/// rates, its sample availability, its LDBWS-inferred severity and its daily
+/// and half-hourly stats are all about trains, so a rail replacement bus
+/// (often "cancelled" on the board while its train is the real service) or a
+/// ferry must not move them. Every one of those readers is fed from the map
+/// this prunes (`aggregate`'s severity inference through
+/// `relevant_departures`, and `dedup::dedup_new_sample_stats`), so filtering
+/// here is the one point that keeps them all consistent, in every
+/// `SAMPLE_FILTER_MODE` (the rules only ever see the rows that remain).
+/// `ServiceMode::Other` (any mode this build does not know) is excluded too:
+/// an unknown mode is not known to be a train, and a train row never carries
+/// a mode.
+///
+/// This only prunes the aggregator's per-cycle copy; `station_samples` is
+/// untouched, so the rows stay stored and the api can show them. A row with
+/// no mode (every train, and every row written before the field existed) is
+/// kept exactly as before, so with no bus or ferry rows this changes nothing.
+pub(crate) fn drop_non_train_departures(
+    samples: &mut HashMap<String, StationSample>,
+) -> NonTrainExcluded {
+    let mut excluded = NonTrainExcluded::default();
+    for sample in samples.values_mut() {
+        sample.departures.retain(|dep| match dep.mode {
+            None => true,
+            Some(mode) => {
+                excluded.add(mode);
+                false
+            }
+        });
+    }
+    excluded
+}
+
+/// Departures [`drop_non_train_departures`] removed in one cycle, by mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NonTrainExcluded {
+    pub(crate) bus: u64,
+    pub(crate) ferry: u64,
+    pub(crate) other: u64,
+}
+
+impl NonTrainExcluded {
+    fn add(&mut self, mode: ServiceMode) {
+        match mode {
+            ServiceMode::Bus => self.bus += 1,
+            ServiceMode::Ferry => self.ferry += 1,
+            ServiceMode::Other => self.other += 1,
+        }
+    }
+
+    pub(crate) fn total(self) -> u64 {
+        self.bus + self.ferry + self.other
+    }
+
+    /// Adds the cycle's counts to
+    /// `distant_signal_aggregator_non_train_rows_excluded_total{mode}`. A row
+    /// is counted each cycle it is on a board the aggregator reads, so this
+    /// is rows seen per cycle, not distinct services.
+    pub(crate) fn record_metrics(self) {
+        for (mode, n) in [
+            ("bus", self.bus),
+            ("ferry", self.ferry),
+            ("other", self.other),
+        ] {
+            metrics::counter!(
+                ds_runtime::metrics::metric_name("aggregator_non_train_rows_excluded_total"),
+                "mode" => mode
+            )
+            .increment(n);
+        }
+    }
+}
+
 /// Raw sample-derived numbers for a line: how many recently-sampled
 /// departures were delayed/cancelled, and by how much on average. Computed
 /// independently of whether the line also has an incident-derived status —
@@ -2771,6 +2850,7 @@ mod tests {
         is_cancelled: bool,
     ) -> StationDeparture {
         StationDeparture {
+            mode: None,
             service_id: "svc".to_string(),
             operator: "SW".to_string(),
             destination_crs: destination_crs.to_string(),
@@ -5298,6 +5378,7 @@ mod tests {
 
     fn test_line(id: &str, full_coverage_enabled: bool) -> LineDefinition {
         LineDefinition {
+            opens: None,
             id: id.to_string(),
             name: id.to_string(),
             mode: "national-rail".to_string(),
@@ -7071,6 +7152,213 @@ mod tests {
             ),
             sample("CDQ", vec![board_departure("AW", "RHY", &["HHL", "RHY"])]),
         ])
+    }
+
+    // Bus and ferry departures (`StationDeparture.mode`) stay out of the line
+    // statistics: see `drop_non_train_departures`.
+
+    /// `departure` (an `SW` train bound for `AON`) with its own service id
+    /// and a mode.
+    fn non_train(
+        id: &str,
+        mode: Option<ServiceMode>,
+        delay_minutes: i32,
+        is_cancelled: bool,
+    ) -> StationDeparture {
+        StationDeparture {
+            service_id: id.to_string(),
+            mode,
+            ..departure("AON", delay_minutes, is_cancelled)
+        }
+    }
+
+    fn train(id: &str, delay_minutes: i32, is_cancelled: bool) -> StationDeparture {
+        non_train(id, None, delay_minutes, is_cancelled)
+    }
+
+    /// Five on-time trains plus a cancelled and a delayed bus, a delayed
+    /// ferry and a cancelled `Other`: counted as trains these would make
+    /// Alton severe.
+    fn alton_board(with_non_train: bool) -> HashMap<String, StationSample> {
+        let mut departures: Vec<StationDeparture> =
+            (0..5).map(|i| train(&format!("t{i}"), 0, false)).collect();
+        if with_non_train {
+            departures.extend([
+                non_train("b1", Some(ServiceMode::Bus), 0, true),
+                non_train("b2", Some(ServiceMode::Bus), 0, true),
+                non_train("b3", Some(ServiceMode::Bus), 30, false),
+                non_train("f1", Some(ServiceMode::Ferry), 45, false),
+                non_train("o1", Some(ServiceMode::Other), 0, true),
+            ]);
+        }
+        HashMap::from([sample("AHT", departures)])
+    }
+
+    #[test]
+    fn bus_and_ferry_rows_would_skew_the_status_if_counted() {
+        // Guards the tests below: without the exclusion the same board is
+        // clearly not good service.
+        let lines = load_all_lines();
+        let status = infer_from_samples(
+            &lines["swr-alton"],
+            &alton_board(true),
+            &Defaults::default(),
+        );
+        assert_ne!(status.severity, Severity::GoodService);
+    }
+
+    #[test]
+    fn bus_ferry_and_other_rows_leave_the_line_status_unchanged() {
+        let lines = load_all_lines();
+        let alton = &lines["swr-alton"];
+        let defaults = Defaults::default();
+        let trains_only = infer_from_samples(alton, &alton_board(false), &defaults);
+
+        let mut mixed = alton_board(true);
+        let excluded = drop_non_train_departures(&mut mixed);
+        let with_excluded = infer_from_samples(alton, &mixed, &defaults);
+
+        assert_eq!(
+            excluded,
+            NonTrainExcluded {
+                bus: 3,
+                ferry: 1,
+                other: 1
+            }
+        );
+        assert_eq!(excluded.total(), 5);
+        assert_eq!(trains_only.severity, Severity::GoodService);
+        assert_eq!(with_excluded.severity, trains_only.severity);
+        assert_eq!(with_excluded.sample_stats, trains_only.sample_stats);
+        assert_eq!(
+            with_excluded.sample_availability,
+            trains_only.sample_availability
+        );
+        assert_eq!(with_excluded.reason, trains_only.reason);
+    }
+
+    #[test]
+    fn on_time_buses_do_not_dilute_a_disrupted_trains_status() {
+        let lines = load_all_lines();
+        let alton = &lines["swr-alton"];
+        let defaults = Defaults::default();
+        // Three of four trains delayed, plus a stream of on-time buses that
+        // would pull the delay rate under the severe threshold.
+        let mut trains: Vec<StationDeparture> = vec![
+            train("t0", 10, false),
+            train("t1", 12, false),
+            train("t2", 8, false),
+            train("t3", 0, false),
+        ];
+        let reference = infer_from_samples(
+            alton,
+            &HashMap::from([sample("AHT", trains.clone())]),
+            &defaults,
+        );
+        assert_eq!(reference.severity, Severity::SevereDelays);
+        trains
+            .extend((0..12).map(|i| non_train(&format!("b{i}"), Some(ServiceMode::Bus), 0, false)));
+        let mut samples = HashMap::from([sample("AHT", trains)]);
+        assert_eq!(drop_non_train_departures(&mut samples).bus, 12);
+        let status = infer_from_samples(alton, &samples, &defaults);
+        assert_eq!(status.severity, Severity::SevereDelays);
+        assert_eq!(status.sample_stats, reference.sample_stats);
+    }
+
+    #[test]
+    fn rows_without_a_mode_are_untouched() {
+        let mut samples = alton_board(false);
+        let before = serde_json::to_value(&samples["AHT"].departures).unwrap();
+        let excluded = drop_non_train_departures(&mut samples);
+        assert_eq!(excluded, NonTrainExcluded::default());
+        assert_eq!(excluded.total(), 0);
+        assert_eq!(
+            serde_json::to_value(&samples["AHT"].departures).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_board_of_only_non_train_rows_stays_in_the_map_with_no_departures() {
+        // The row exists (the station was polled), it just has no trains:
+        // BelowThreshold, as an empty board always was, not NoCoverage.
+        let lines = load_all_lines();
+        let alton = &lines["swr-alton"];
+        let mut samples = HashMap::from([sample(
+            "AHT",
+            vec![non_train("b1", Some(ServiceMode::Bus), 0, true)],
+        )]);
+        drop_non_train_departures(&mut samples);
+        assert!(samples["AHT"].departures.is_empty());
+        let status = infer_from_samples(alton, &samples, &Defaults::default());
+        assert_eq!(status.severity, Severity::GoodService);
+        assert!(matches!(
+            status.sample_availability,
+            SampleAvailability::BelowThreshold { observed: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn the_daily_stats_count_only_trains() {
+        let lines = load_all_lines();
+        let alton = &lines["swr-alton"];
+        let defaults = Defaults::default();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let stats = |samples: &HashMap<String, StationSample>| {
+            let mut ledger = crate::dedup::SeenServiceLedger::new();
+            crate::dedup::dedup_new_sample_stats(
+                &mut ledger,
+                "swr-alton",
+                today,
+                alton,
+                samples,
+                &defaults,
+                SampleRule::Legacy,
+            )
+        };
+        let reference = stats(&alton_board(false));
+        assert_eq!(reference.as_ref().map(|s| s.total), Some(5));
+        let mut mixed = alton_board(true);
+        drop_non_train_departures(&mut mixed);
+        assert_eq!(stats(&mixed), reference);
+    }
+
+    #[test]
+    fn every_sample_filter_mode_ignores_non_train_rows_alike() {
+        let reference = shadow_boards();
+        let mut mixed = shadow_boards();
+        for crs in ["WNC", "RHY", "CDQ"] {
+            let board = mixed.get_mut(crs).unwrap();
+            let (operator, destination) = if crs == "WNC" {
+                ("GW", "SLO")
+            } else {
+                ("AW", "BGN")
+            };
+            for (i, mode) in [ServiceMode::Bus, ServiceMode::Ferry, ServiceMode::Other]
+                .into_iter()
+                .enumerate()
+            {
+                board.departures.push(StationDeparture {
+                    service_id: format!("{crs}-{i}"),
+                    mode: Some(mode),
+                    is_cancelled: true,
+                    cancel_reason: Some("a replacement bus".to_string()),
+                    ..board_departure(operator, destination, &[destination])
+                });
+            }
+        }
+        assert_eq!(drop_non_train_departures(&mut mixed).total(), 9);
+        for mode in [
+            SampleFilterMode::Legacy,
+            SampleFilterMode::Shadow,
+            SampleFilterMode::Touches,
+        ] {
+            assert_eq!(
+                normalised(&aggregate_in(mode, &mixed)),
+                normalised(&aggregate_in(mode, &reference)),
+                "{mode:?}"
+            );
+        }
     }
 
     /// Statuses as JSON with the per-call `validity.from_date` (`Utc::now()`

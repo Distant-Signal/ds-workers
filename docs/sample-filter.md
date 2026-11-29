@@ -51,6 +51,32 @@ wmr-shrewsbury-local.
 Any other value fails startup. Each step is a config change, so it can be
 reverted without a release.
 
+## Bus and ferry rows
+
+A board row with a `mode` (`StationDeparture.mode`: `bus`, `ferry`, or
+`other` for a mode this build does not know) is a replacement bus or a
+ferry, not a train. A train row carries no `mode`, and neither does any row
+stored before the field existed. The line statistics are about trains: a
+cancelled rail replacement bus, or a stream of on-time buses, would
+otherwise move a line's delay and cancellation rates, its sample
+availability, its inferred severity and its daily and half-hourly stats.
+
+So the aggregator drops those rows from its in-memory copy of
+`station_samples` right after loading it and dropping stale rows
+(`aggregation::drop_non_train_departures`, called in `main.rs`). Every
+reader of the samples (the status inference and the dedup rollup) is fed
+from that one map, in every `SAMPLE_FILTER_MODE`, so legacy, shadow and
+touches all see the same train-only boards, and with no moded rows nothing
+changes. Nothing is deleted: the rows stay in `station_samples` for the api
+to show, only the line statistics ignore them. A board with only bus or
+ferry rows still counts as a polled row (sample availability
+below threshold, not no coverage).
+
+`distant_signal_aggregator_non_train_rows_excluded_total{mode}` (counter,
+`mode` = `bus`, `ferry` or `other`, registered at 0 at startup) counts the
+rows dropped. A row is counted every cycle it is on a board, so it is rows
+seen per cycle, not distinct services.
+
 ## Metrics
 
 The comparison covers only the lines the touches rule applies to (on every

@@ -294,6 +294,7 @@ mod tests {
 
     fn line(id: &str, sample_stations: &[&str]) -> LineDefinition {
         LineDefinition {
+            opens: None,
             id: id.to_string(),
             name: id.to_string(),
             mode: "national-rail".to_string(),
@@ -328,6 +329,7 @@ mod tests {
 
     fn departure(service_id: &str, delay_minutes: i32, is_cancelled: bool) -> StationDeparture {
         StationDeparture {
+            mode: None,
             service_id: service_id.to_string(),
             operator: "SW".to_string(),
             destination_crs: "AON".to_string(),

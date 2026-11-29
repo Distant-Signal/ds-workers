@@ -638,6 +638,10 @@ async fn run_cycle(
     // `dedup::dedup_new_sample_stats`'s daily "distinct trains" rollup -- see
     // the same live-only view. See `aggregation::drop_stale_samples`.
     let stale_samples_dropped = aggregation::drop_stale_samples(&mut samples, chrono::Utc::now());
+    // Bus and ferry departures are not trains: out of the line statistics,
+    // still stored. See `aggregation::drop_non_train_departures`.
+    let non_train_excluded = aggregation::drop_non_train_departures(&mut samples);
+    non_train_excluded.record_metrics();
 
     // Station names resolve the places each incident names into line
     // evidence (`common::station_resolver`), and "No trains between X and
@@ -886,6 +890,7 @@ async fn run_cycle(
         lines = reports.len(),
         incidents = incidents.len(),
         stale_sample_stations_dropped = stale_samples_dropped,
+        non_train_rows_excluded = non_train_excluded.total(),
         removed_lines = removed,
         deduped_new_services = new_services_this_cycle,
         daily_stats_recorded = daily_stats_recorded,
@@ -1493,6 +1498,7 @@ mod tests {
 
     fn line_def(id: &str) -> LineDefinition {
         LineDefinition {
+            opens: None,
             id: id.to_string(),
             name: id.to_string(),
             mode: "tube".to_string(),

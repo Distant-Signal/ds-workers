@@ -453,6 +453,7 @@ pub(crate) fn init_metrics(relevance: &SampleRelevance) {
     metrics::gauge!(metric_name("aggregator_sample_filter_touch_lines"))
         .set(relevance.touch_line_count() as f64);
     ShadowTally::default().record_metrics();
+    crate::aggregation::NonTrainExcluded::default().record_metrics();
 }
 
 #[cfg(test)]
@@ -462,6 +463,7 @@ mod tests {
 
     fn line(id: &str, operators: &[&str], stations: &[&str], filter: &[&str]) -> LineDefinition {
         LineDefinition {
+            opens: None,
             id: id.to_string(),
             name: id.to_string(),
             mode: "national-rail".to_string(),
@@ -495,6 +497,7 @@ mod tests {
 
     fn dep(operator: &str, destination: &str, calls: &[&str]) -> StationDeparture {
         StationDeparture {
+            mode: None,
             service_id: "svc".to_string(),
             operator: operator.to_string(),
             destination_crs: destination.to_string(),
