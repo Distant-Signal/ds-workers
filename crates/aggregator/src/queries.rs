@@ -2905,6 +2905,7 @@ mod tests {
         const LINE_ID: &str = "TEST-CARRY-FORWARD-LINE";
 
         let line = LineDefinition {
+            opens: None,
             id: LINE_ID.to_string(),
             name: "Test Carry-Forward Line".to_string(),
             mode: "national-rail".to_string(),
@@ -2927,6 +2928,7 @@ mod tests {
 
         fn departure(delay_minutes: i32) -> StationDeparture {
             StationDeparture {
+                mode: None,
                 service_id: "svc".to_string(),
                 operator: "SW".to_string(),
                 destination_crs: "AON".to_string(),
