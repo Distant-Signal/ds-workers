@@ -121,6 +121,7 @@ use common::{
 };
 
 use crate::aggregation::{relevant_departures, stats_from_departures};
+use crate::sample_filter::SampleRule;
 
 /// In-memory record of which Darwin `service_id`s have already been counted
 /// for a given `(line_id, period)` pair. See module docs for why in-memory
@@ -237,6 +238,9 @@ impl SeenServiceLedger {
 /// period" -- where a single newly-seen train is still one real,
 /// worth-counting observation, even on a cycle where the whole window
 /// happened to be sparse.
+///
+/// `rule` must be the one the line's status used this cycle
+/// (`SampleRelevance::status_rule`), so the stats count the same trains.
 pub(crate) fn dedup_new_sample_stats(
     ledger: &mut SeenServiceLedger,
     line_id: &str,
@@ -244,9 +248,10 @@ pub(crate) fn dedup_new_sample_stats(
     line: &LineDefinition,
     samples: &HashMap<String, StationSample>,
     defaults: &Defaults,
+    rule: SampleRule<'_>,
 ) -> Option<SampleStats> {
     let thresholds = thresholds_for(defaults, &line.severity_overrides);
-    let relevant = relevant_departures(line, samples);
+    let relevant = relevant_departures(line, samples, rule);
 
     let new_departures: Vec<&StationDeparture> = relevant
         .into_iter()
@@ -265,6 +270,27 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use common::Station;
+
+    /// [`super::dedup_new_sample_stats`] under the legacy rule, which every
+    /// test here is about.
+    fn dedup_new_sample_stats(
+        ledger: &mut SeenServiceLedger,
+        line_id: &str,
+        period: NaiveDate,
+        line: &LineDefinition,
+        samples: &HashMap<String, StationSample>,
+        defaults: &Defaults,
+    ) -> Option<SampleStats> {
+        super::dedup_new_sample_stats(
+            ledger,
+            line_id,
+            period,
+            line,
+            samples,
+            defaults,
+            SampleRule::Legacy,
+        )
+    }
 
     fn line(id: &str, sample_stations: &[&str]) -> LineDefinition {
         LineDefinition {

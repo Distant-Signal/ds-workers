@@ -380,6 +380,16 @@ pub(crate) struct Config {
     #[arg(long, env, default_value_t = false)]
     pub full_coverage_enabled_default: bool,
 
+    /// Which live board departures count for a line's LDBWS-inferred
+    /// status and sample stats (`crate::sample_filter`): `legacy` (the
+    /// default, today's rule exactly), `shadow` (legacy decides; the
+    /// `touches` rule is evaluated beside it and the difference recorded in
+    /// the `aggregator_sample_filter_*` metrics) or `touches` (a filtered
+    /// line also counts its operators' trains whose pattern touches its
+    /// distinguishing stations). Any other value fails startup.
+    #[arg(long, env, value_enum, default_value_t = crate::sample_filter::SampleFilterMode::Legacy)]
+    pub sample_filter_mode: crate::sample_filter::SampleFilterMode,
+
     /// Optional archive-then-delete cold storage for retention prunes
     /// (`ARCHIVE_*` env vars). Off by default; see `crate::archive`.
     #[command(flatten)]
@@ -524,6 +534,32 @@ mod tests {
             "sparse all-cancelled verdicts are shadow-only by default"
         );
         assert_eq!(window.full_coverage_sparse_min_cancelled, 2);
+        assert_eq!(
+            config.sample_filter_mode,
+            crate::sample_filter::SampleFilterMode::Legacy,
+            "the sample filter keeps today's rule unless explicitly switched"
+        );
+    }
+
+    #[test]
+    fn the_sample_filter_mode_parses_and_rejects_unknown_values() {
+        use crate::sample_filter::SampleFilterMode;
+        for (value, want) in [
+            ("legacy", SampleFilterMode::Legacy),
+            ("shadow", SampleFilterMode::Shadow),
+            ("touches", SampleFilterMode::Touches),
+        ] {
+            let config = Config::try_parse_from(minimal_args(&["--sample-filter-mode", value]))
+                .expect("a known mode parses");
+            assert_eq!(config.sample_filter_mode, want);
+            assert_eq!(want.as_str(), value);
+        }
+        for value in ["on", "enforce", ""] {
+            assert!(
+                Config::try_parse_from(minimal_args(&["--sample-filter-mode", value])).is_err(),
+                "{value:?} must be refused"
+            );
+        }
     }
 
     #[test]

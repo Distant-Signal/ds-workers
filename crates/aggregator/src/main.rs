@@ -14,6 +14,7 @@ mod dedup;
 mod full_coverage_window;
 mod no_trains;
 mod queries;
+mod sample_filter;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -104,6 +105,17 @@ async fn run() -> anyhow::Result<()> {
         .map(|l| (l.id.clone(), l.clone()))
         .collect();
     tracing::info!(count = static_lines.len(), "loaded static line catalogue");
+    // Which board departures count for a line (SAMPLE_FILTER_MODE, legacy
+    // by default). The touch sets are a pure function of the catalogue
+    // loaded above, so they are computed once here.
+    let sample_relevance =
+        sample_filter::SampleRelevance::new(config.sample_filter_mode, &config.lines);
+    tracing::info!(
+        mode = sample_relevance.mode().as_str(),
+        touch_lines = sample_relevance.touch_line_count(),
+        "sample filter"
+    );
+    sample_filter::init_metrics(&sample_relevance);
 
     let defaults = Defaults {
         // FULL_COVERAGE_SPARSE_MIN_CANCELLED: the chart's knob for rule A;
@@ -171,6 +183,7 @@ async fn run() -> anyhow::Result<()> {
             &mut dedup_ledger,
             config.full_coverage_enabled_default,
             &window_settings,
+            &sample_relevance,
         )
         .await;
 
@@ -579,6 +592,7 @@ async fn run_cycle(
     dedup_ledger: &mut SeenServiceLedger,
     full_coverage_enabled_default: bool,
     window_settings: &full_coverage_window::WindowSettings,
+    sample_relevance: &sample_filter::SampleRelevance,
 ) -> anyhow::Result<()> {
     // Every custom line loaded here is merged into the global catalogue and
     // then fully re-evaluated below -- its own matcher pass against every
@@ -643,6 +657,7 @@ async fn run_cycle(
         &registry,
         defaults,
         &station_names,
+        sample_relevance,
     );
     // Future disruption notes beside each line's status (2026-10-06).
     let upcoming = aggregation::upcoming_by_line(
@@ -773,6 +788,7 @@ async fn run_cycle(
                 line,
                 &samples,
                 defaults,
+                sample_relevance.status_rule(),
             );
             if let Some(ref stats) = deduped {
                 new_services_this_cycle += stats.total as u64;

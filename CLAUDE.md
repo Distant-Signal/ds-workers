@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 the background workers `aggregator` (line status), `enricher` (incident
 text through an LLM, with its `eval/` harness) and `notifier` (Web Push),
 and their docs (`docs/`: the enricher's providers and evaluation, the cold
-archive).
+archive, line sample filtering).
 
 The shared crates come from
 [ds-core](https://github.com/Distant-Signal/ds-core) by git tag, all on one

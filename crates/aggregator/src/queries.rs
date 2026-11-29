@@ -2986,6 +2986,7 @@ mod tests {
             &registry,
             &defaults,
             &crate::no_trains::StationGazetteer::default(),
+            &crate::sample_filter::SampleRelevance::default(),
         );
         let report1 = reports1.get(LINE_ID).expect("line should have a report");
         assert_eq!(
@@ -3018,6 +3019,7 @@ mod tests {
             &registry,
             &defaults,
             &crate::no_trains::StationGazetteer::default(),
+            &crate::sample_filter::SampleRelevance::default(),
         );
         let report2 = reports2.get(LINE_ID).expect("line should have a report");
         let fresh_from_date_cycle_2 = serde_json::to_value(report2.statuses[0].validity.from_date)
