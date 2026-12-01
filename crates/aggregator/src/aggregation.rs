@@ -3089,6 +3089,7 @@ mod tests {
     /// alone.
     fn sample_polled_minutes_ago(crs: &str, age_minutes: i64) -> StationSample {
         StationSample {
+            truncated_to: None,
             crs: crs.to_string(),
             polled_at: Utc::now() - Duration::minutes(age_minutes),
             departures: vec![
@@ -3234,6 +3235,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 // Only 2 relevant departures, below the default min_sample_size of 3.
@@ -3278,6 +3280,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3310,6 +3313,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3359,6 +3363,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3393,6 +3398,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3426,6 +3432,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3459,6 +3466,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3493,6 +3501,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3674,6 +3683,7 @@ mod tests {
         samples.insert(
             "FNH".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "FNH".to_string(),
                 polled_at: Utc::now(),
                 departures: severe.clone(),
@@ -3682,6 +3692,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: severe,
@@ -3691,6 +3702,7 @@ mod tests {
         samples.insert(
             "PAD".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "PAD".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![departure("RDG", 20, false)],
@@ -3720,6 +3732,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3754,6 +3767,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3820,6 +3834,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -3946,6 +3961,7 @@ mod tests {
         samples.insert(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
@@ -6488,6 +6504,7 @@ mod tests {
                 (
                     (*crs).to_string(),
                     StationSample {
+                        truncated_to: None,
                         crs: (*crs).to_string(),
                         polled_at: Utc::now(),
                         departures: vec![late(25), late(30), late(20), late(40)],
@@ -7230,6 +7247,7 @@ mod tests {
         (
             crs.to_string(),
             StationSample {
+                truncated_to: None,
                 crs: crs.to_string(),
                 polled_at: Utc::now(),
                 departures,
@@ -7872,6 +7890,7 @@ mod min_affected_tests {
         HashMap::from([(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures,
