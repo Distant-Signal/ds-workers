@@ -2951,8 +2951,9 @@ mod tests {
             }
         }
 
-        // 1 of 4 delayed (>= the 5-minute default threshold) -> exactly at
-        // the 25% minor-delays default threshold -> a stable, non-good-
+        // 2 of 8 delayed (>= the 5-minute default threshold) -> exactly at
+        // the 25% minor-delays default threshold (and two affected trains,
+        // the default MIN_AFFECTED_TRAINS) -> a stable, non-good-
         // service `LdbwsInferred` status, the design doc's primary/
         // high-volume case (not the lower-stakes good_service() fallback).
         let samples: HashMap<String, StationSample> = HashMap::from([(
@@ -2960,7 +2961,16 @@ mod tests {
             StationSample {
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
-                departures: vec![departure(10), departure(0), departure(0), departure(0)],
+                departures: vec![
+                    departure(10),
+                    departure(10),
+                    departure(0),
+                    departure(0),
+                    departure(0),
+                    departure(0),
+                    departure(0),
+                    departure(0),
+                ],
             },
         )]);
 

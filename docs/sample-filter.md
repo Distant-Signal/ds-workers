@@ -77,6 +77,44 @@ below threshold, not no coverage).
 rows dropped. A row is counted every cycle it is on a board, so it is rows
 seen per cycle, not distinct services.
 
+## Minimum affected trains (`MIN_AFFECTED_TRAINS`)
+
+On a line with only three to five trains on its boards, one late or
+cancelled train moves the rates past a threshold (1 of 3 delayed is 33%).
+`classify` works on rates, with `min_sample_size` (3) as the only size
+guard, so a single train could read as Minor Delays, Severe Delays or
+Reduced Service. A line's board-inferred status now also needs at least
+`MIN_AFFECTED_TRAINS` affected trains (default 2). With fewer, the status
+stays Good Service: with one affected train that is all the rest of the
+sample supports. `1` restores the rate-only rule.
+
+An affected train is a cancelled one, or a delayed one (at or past the
+severity delay threshold), or one skipping a stop on the line, as the rates
+count them. Cancelled trains are never also delayed or skipping; a late
+train that also skips a stop is one train, so the count is cancelled plus
+the larger of delayed and skipping (the fewest trains the stats can
+mean).
+
+It applies to the board-inferred path only (`infer_from_samples`, and the
+live stats that may escalate an incident's status), identically under
+`legacy`, `shadow` and `touches`: the rule sees the rows left after the
+mode's filter, and the shadow comparison's `rule_outcome` for both rules
+goes through the same gate. Incident, Knowledgebase and TRUST based
+statuses (including full-coverage stats) are unchanged. A suppressed report
+still attaches its sample stats.
+
+`distant_signal_aggregator_single_train_reports_suppressed_total{severity}`
+(counter, `severity` = `part_suspended`, `reduced_service`, `severe_delays`
+or `minor_delays`, registered at 0 at startup) counts the reports the rule
+held back: the severity the rates alone would have given. It counts line
+evaluations per cycle, like the other counters here. The startup log line
+`sample filter` carries `min_affected_trains`.
+
+Deploy: the aggregator reads the env var `MIN_AFFECTED_TRAINS`. The
+ds-deploy chart needs an `aggregator.minAffectedTrains` value (integer,
+default 2) rendered into that env var in the aggregator Deployment; until
+it is added the binary's default of 2 applies.
+
 ## Metrics
 
 The comparison covers only the lines the touches rule applies to (on every

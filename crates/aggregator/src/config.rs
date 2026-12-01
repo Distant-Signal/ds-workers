@@ -390,6 +390,16 @@ pub(crate) struct Config {
     #[arg(long, env, value_enum, default_value_t = crate::sample_filter::SampleFilterMode::Legacy)]
     pub sample_filter_mode: crate::sample_filter::SampleFilterMode,
 
+    /// The fewest affected trains (cancelled, or delayed or skipping a
+    /// stop) a live-board-inferred line status needs before it is reported
+    /// as anything but Good Service. With fewer, the status stays Good
+    /// Service and
+    /// `distant_signal_aggregator_single_train_reports_suppressed_total`
+    /// counts the suppressed report. Incident, Knowledgebase and TRUST
+    /// based statuses are not affected. `1` is the old rate-only rule.
+    #[arg(long, env, default_value_t = crate::sample_filter::DEFAULT_MIN_AFFECTED_TRAINS)]
+    pub min_affected_trains: usize,
+
     /// Optional archive-then-delete cold storage for retention prunes
     /// (`ARCHIVE_*` env vars). Off by default; see `crate::archive`.
     #[command(flatten)]
@@ -539,6 +549,15 @@ mod tests {
             crate::sample_filter::SampleFilterMode::Legacy,
             "the sample filter keeps today's rule unless explicitly switched"
         );
+        assert_eq!(config.min_affected_trains, 2);
+    }
+
+    #[test]
+    fn min_affected_trains_parses_and_rejects_non_numbers() {
+        let config = Config::try_parse_from(minimal_args(&["--min-affected-trains", "1"]))
+            .expect("a count parses");
+        assert_eq!(config.min_affected_trains, 1);
+        assert!(Config::try_parse_from(minimal_args(&["--min-affected-trains", "two"])).is_err());
     }
 
     #[test]
