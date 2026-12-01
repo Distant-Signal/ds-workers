@@ -109,10 +109,12 @@ async fn run() -> anyhow::Result<()> {
     // by default). The touch sets are a pure function of the catalogue
     // loaded above, so they are computed once here.
     let sample_relevance =
-        sample_filter::SampleRelevance::new(config.sample_filter_mode, &config.lines);
+        sample_filter::SampleRelevance::new(config.sample_filter_mode, &config.lines)
+            .with_min_affected_trains(config.min_affected_trains);
     tracing::info!(
         mode = sample_relevance.mode().as_str(),
         touch_lines = sample_relevance.touch_line_count(),
+        min_affected_trains = sample_relevance.min_affected_trains(),
         "sample filter"
     );
     sample_filter::init_metrics(&sample_relevance);

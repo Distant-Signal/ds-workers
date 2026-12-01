@@ -224,15 +224,34 @@ impl<'a> SampleRule<'a> {
     }
 }
 
+/// The default for `MIN_AFFECTED_TRAINS`: a board-inferred line status needs
+/// at least this many affected trains (cancelled, or delayed or skipping a
+/// stop). `1` restores the rate-only rule.
+pub(crate) const DEFAULT_MIN_AFFECTED_TRAINS: usize = 2;
+
 /// The mode and the startup-computed touch sets, threaded into every cycle.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SampleRelevance {
     mode: SampleFilterMode,
     touch: HashMap<String, TouchSet>,
+    /// `MIN_AFFECTED_TRAINS`, applied to the board-inferred rate path under
+    /// every mode (`aggregation::classify_gated`).
+    min_affected_trains: usize,
     /// The lines whose inferred severity disagreed last cycle, and how, so
     /// a disagreement is logged when it starts and when it ends rather than
     /// every cycle.
     disagreeing: Mutex<BTreeMap<String, Direction>>,
+}
+
+impl Default for SampleRelevance {
+    fn default() -> Self {
+        Self {
+            mode: SampleFilterMode::default(),
+            touch: HashMap::new(),
+            min_affected_trains: DEFAULT_MIN_AFFECTED_TRAINS,
+            disagreeing: Mutex::default(),
+        }
+    }
 }
 
 impl SampleRelevance {
@@ -240,8 +259,18 @@ impl SampleRelevance {
         Self {
             mode,
             touch: touch_sets(lines),
-            disagreeing: Mutex::default(),
+            ..Self::default()
         }
+    }
+
+    /// Sets the minimum number of affected trains (`MIN_AFFECTED_TRAINS`).
+    pub(crate) fn with_min_affected_trains(mut self, min_affected_trains: usize) -> Self {
+        self.min_affected_trains = min_affected_trains;
+        self
+    }
+
+    pub(crate) fn min_affected_trains(&self) -> usize {
+        self.min_affected_trains
     }
 
     pub(crate) fn mode(&self) -> SampleFilterMode {
@@ -454,6 +483,7 @@ pub(crate) fn init_metrics(relevance: &SampleRelevance) {
         .set(relevance.touch_line_count() as f64);
     ShadowTally::default().record_metrics();
     crate::aggregation::NonTrainExcluded::default().record_metrics();
+    crate::aggregation::SuppressedReports::default().record_metrics();
 }
 
 #[cfg(test)]

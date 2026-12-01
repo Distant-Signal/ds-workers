@@ -13,7 +13,7 @@
 //!    optional pair — `validity_for_output` below picks one period for the
 //!    (still-singular) `LineStatus.validity` field.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use common::{
@@ -213,6 +213,8 @@ pub(crate) fn aggregate_at(
     // all, live samples that show disruption get their own LDBWS-inferred
     // status beside the notice, as they would on a line with no incident.
     let rule = relevance.status_rule();
+    let min_affected = relevance.min_affected_trains();
+    let mut suppressed = SuppressedReports::default();
     let mut tally = ShadowTally::default();
     for line in lines.values() {
         if let Some(comparison) = relevance.comparison_rule()
@@ -220,15 +222,16 @@ pub(crate) fn aggregate_at(
         {
             tally.add(
                 &line.id,
-                rule_outcome(line, samples, defaults, SampleRule::Legacy),
-                rule_outcome(line, samples, defaults, comparison),
+                rule_outcome(line, samples, defaults, SampleRule::Legacy, min_affected),
+                rule_outcome(line, samples, defaults, comparison, min_affected),
             );
         }
         let report = reports.get_mut(&line.id).unwrap();
         if report.statuses.is_empty() {
-            report
-                .statuses
-                .push(infer_from_samples(line, samples, defaults, rule));
+            let (inferred, held_back) =
+                infer_from_samples_gated(line, samples, defaults, rule, min_affected);
+            suppressed.add(held_back);
+            report.statuses.push(inferred);
             continue;
         }
         let availability = compute_sample_availability(line, samples, defaults, rule);
@@ -240,8 +243,13 @@ pub(crate) fn aggregate_at(
             let thresholds = thresholds_for(defaults, &line.severity_overrides);
             for status in &mut report.statuses {
                 if in_effect_now(status, now) {
-                    let (escalated, annotation) =
-                        escalate_from_sample_stats(status.severity, &stats, &thresholds);
+                    let (escalated, annotation, held_back) = escalate_from_sample_stats(
+                        status.severity,
+                        &stats,
+                        &thresholds,
+                        min_affected,
+                    );
+                    suppressed.add(held_back);
                     status.severity = escalated;
                     if let Some(annotation) = annotation {
                         status.reason.push_str(&format!(" ({annotation})"));
@@ -251,7 +259,9 @@ pub(crate) fn aggregate_at(
             }
         }
         if !any_in_effect {
-            let inferred = infer_from_samples(line, samples, defaults, rule);
+            let (inferred, held_back) =
+                infer_from_samples_gated(line, samples, defaults, rule, min_affected);
+            suppressed.add(held_back);
             if severity_rank(inferred.severity) > severity_rank(Severity::GoodService) {
                 report.statuses.push(inferred);
             }
@@ -260,6 +270,7 @@ pub(crate) fn aggregate_at(
     if relevance.comparison_rule().is_some() {
         relevance.record(&tally);
     }
+    suppressed.record_metrics();
 
     reports
 }
@@ -272,8 +283,9 @@ pub(crate) fn rule_outcome(
     samples: &HashMap<String, StationSample>,
     defaults: &Defaults,
     rule: SampleRule<'_>,
+    min_affected: usize,
 ) -> RuleOutcome {
-    let status = infer_from_samples(line, samples, defaults, rule);
+    let (status, _) = infer_from_samples_gated(line, samples, defaults, rule, min_affected);
     RuleOutcome {
         relevant: relevant_departures(line, samples, rule).len(),
         usable: matches!(status.sample_availability, SampleAvailability::Available(_)),
@@ -1682,12 +1694,13 @@ fn compute_sample_availability(
     clippy::similar_names,
     reason = "counts stay far below 2^52, so the f64 ratio is exact; the similar names are distinct domain terms"
 )]
-fn infer_from_samples(
+fn infer_from_samples_gated(
     line: &LineDefinition,
     samples: &HashMap<String, StationSample>,
     defaults: &Defaults,
     rule: SampleRule<'_>,
-) -> LineStatus {
+    min_affected: usize,
+) -> (LineStatus, Option<Severity>) {
     let availability = compute_sample_availability(line, samples, defaults, rule);
     let Some(stats) = availability.sample_stats() else {
         // NoCoverage or BelowThreshold: severity is unchanged (still
@@ -1696,7 +1709,7 @@ fn infer_from_samples(
         // longer discarded here. This is the core fix this plan exists for.
         let mut status = good_service();
         status.sample_availability = availability;
-        return status;
+        return (status, None);
     };
     let thresholds = thresholds_for(defaults, &line.severity_overrides);
 
@@ -1704,7 +1717,7 @@ fn infer_from_samples(
     let delay_rate = stats.delayed as f64 / stats.total as f64;
     let skip_rate = stats.skipped as f64 / stats.total as f64;
 
-    let (severity, mut reason) = classify(
+    let (severity, mut reason, held_back) = classify_gated(
         ClassifyCounts {
             cancel_rate,
             delay_rate,
@@ -1715,12 +1728,13 @@ fn infer_from_samples(
             skipped: stats.skipped,
         },
         &thresholds,
+        min_affected,
     );
     if severity == Severity::GoodService {
         let mut status = good_service();
         status.sample_stats = Some(stats);
         status.sample_availability = availability;
-        return status;
+        return (status, held_back);
     }
 
     // `compute_sample_availability` only returns aggregate counts, not the
@@ -1759,7 +1773,7 @@ fn infer_from_samples(
         .collect();
     affected_stops.sort();
 
-    LineStatus {
+    let status = LineStatus {
         severity,
         reason: reason.clone(),
         validity: ValidityPeriod {
@@ -1780,7 +1794,8 @@ fn infer_from_samples(
         sample_availability: availability,
         full_coverage_stats: None,
         full_coverage_availability: FullCoverageAvailability::NotEnabled,
-    }
+    };
+    (status, None)
 }
 
 /// Whether `dep`, on `board_crs`'s board, counts for `line` under `rule`.
@@ -1923,6 +1938,91 @@ fn classify(counts: ClassifyCounts, thresholds: &Defaults) -> (Severity, String)
     }
 }
 
+/// The fewest trains that can account for `counts`: every cancelled train
+/// (never also delayed or skipping), plus the larger of the delayed and
+/// skipping trains (one delayed train often skips a stop too, so the two are
+/// not added).
+fn affected_trains(cancelled: usize, delayed: usize, skipped: usize) -> usize {
+    cancelled + delayed.max(skipped)
+}
+
+/// [`classify`] for the live-board path (`MIN_AFFECTED_TRAINS`): a
+/// non-Good result that fewer than `min_affected` trains account for is
+/// held back to Good Service, and the severity it would have been is
+/// returned so the caller can count it. With nothing else in the sample
+/// affected, Good Service is what the remaining evidence supports.
+fn classify_gated(
+    counts: ClassifyCounts,
+    thresholds: &Defaults,
+    min_affected: usize,
+) -> (Severity, String, Option<Severity>) {
+    let affected = affected_trains(counts.cancelled, counts.delayed, counts.skipped);
+    let (severity, reason) = classify(counts, thresholds);
+    if severity != Severity::GoodService && affected < min_affected {
+        return (
+            Severity::GoodService,
+            "Good Service".to_string(),
+            Some(severity),
+        );
+    }
+    (severity, reason, None)
+}
+
+/// The severities [`classify_gated`] held back in one cycle, for
+/// `distant_signal_aggregator_single_train_reports_suppressed_total{severity}`.
+/// Counted per line evaluation, like the sample filter's cycle counters.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SuppressedReports {
+    by_severity: BTreeMap<&'static str, u64>,
+}
+
+impl SuppressedReports {
+    /// The severities a held-back report can have (what `classify` gives).
+    const SEVERITIES: [Severity; 4] = [
+        Severity::PartSuspended,
+        Severity::ReducedService,
+        Severity::SevereDelays,
+        Severity::MinorDelays,
+    ];
+
+    fn label(severity: Severity) -> &'static str {
+        match severity {
+            Severity::PartSuspended => "part_suspended",
+            Severity::ReducedService => "reduced_service",
+            Severity::SevereDelays => "severe_delays",
+            _ => "minor_delays",
+        }
+    }
+
+    pub(crate) fn add(&mut self, held_back: Option<Severity>) {
+        if let Some(severity) = held_back {
+            *self.by_severity.entry(Self::label(severity)).or_default() += 1;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self, severity: Severity) -> u64 {
+        self.by_severity
+            .get(Self::label(severity))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Adds the cycle's counts, registering every label at 0 first.
+    pub(crate) fn record_metrics(&self) {
+        for severity in Self::SEVERITIES {
+            let label = Self::label(severity);
+            metrics::counter!(
+                ds_runtime::metrics::metric_name(
+                    "aggregator_single_train_reports_suppressed_total"
+                ),
+                "severity" => label
+            )
+            .increment(self.by_severity.get(label).copied().unwrap_or(0));
+        }
+    }
+}
+
 /// How the delay candidate's severity compares with the skip candidate's in
 /// [`classify`], on the `common::severity_rank` scale (never `Severity`'s
 /// discriminant order, which runs the other way and does not follow
@@ -1950,18 +2050,27 @@ fn escalate_from_sample_stats(
     severity: Severity,
     stats: &SampleStats,
     thresholds: &Defaults,
-) -> (Severity, Option<String>) {
+    min_affected: usize,
+) -> (Severity, Option<String>, Option<Severity>) {
     if stats.total == 0 {
-        return (severity, None);
+        return (severity, None, None);
+    }
+    // The ungated classification says whether this report is held back (and
+    // only then does it count as suppressed: it would have escalated).
+    let (ungated, _) = classify_stats(stats, thresholds);
+    if affected_trains(stats.cancelled, stats.delayed, stats.skipped) < min_affected {
+        let held_back = (severity_rank(ungated) > severity_rank(severity)).then_some(ungated);
+        return (severity, None, held_back);
     }
     let (sample_severity, reason) = classify_stats(stats, thresholds);
 
     if severity_rank(sample_severity) <= severity_rank(severity) {
-        return (severity, None);
+        return (severity, None, None);
     }
     (
         sample_severity,
         Some(format!("live samples show: {reason}")),
+        None,
     )
 }
 
@@ -2253,7 +2362,14 @@ mod tests {
         samples: &HashMap<String, StationSample>,
         defaults: &Defaults,
     ) -> LineStatus {
-        super::infer_from_samples(line, samples, defaults, SampleRule::Legacy)
+        infer_from_samples_gated(
+            line,
+            samples,
+            defaults,
+            SampleRule::Legacy,
+            crate::sample_filter::DEFAULT_MIN_AFFECTED_TRAINS,
+        )
+        .0
     }
 
     fn compute_sample_availability(
@@ -3303,15 +3419,21 @@ mod tests {
             ..departure("AON", 0, false)
         };
         let mut samples = HashMap::new();
-        // 1 of 4 skips WOK -> 25% skip rate, exactly at the default
-        // minor_delays_skip_pct of 0.25.
+        // 2 of 8 skip WOK -> 25% skip rate, exactly at the default
+        // minor_delays_skip_pct of 0.25 (two affected trains, the default
+        // MIN_AFFECTED_TRAINS; one of four is held back, see
+        // `a_single_affected_train_is_held_back_to_good_service`).
         samples.insert(
             "AHT".to_string(),
             StationSample {
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
+                    skipping.clone(),
                     skipping,
+                    departure("AON", 0, false),
+                    departure("AON", 0, false),
+                    departure("AON", 0, false),
                     departure("AON", 0, false),
                     departure("AON", 0, false),
                     departure("AON", 0, false),
@@ -5393,7 +5515,7 @@ mod tests {
             headcode_prefixes: vec![],
             full_coverage_enabled,
             pass_through: Vec::new(),
-            crs_aliases: std::collections::BTreeMap::new(),
+            crs_aliases: BTreeMap::new(),
             trunk_for: Vec::new(),
         }
     }
@@ -7464,8 +7586,8 @@ mod tests {
         let relevance = SampleRelevance::new(SampleFilterMode::Shadow, &catalogue());
         let comparison = relevance.comparison_rule().expect("shadow compares");
         let windsor = &lines["gwr-windsor-branch"];
-        let legacy = rule_outcome(windsor, &samples, &defaults, SampleRule::Legacy);
-        let touches = rule_outcome(windsor, &samples, &defaults, comparison);
+        let legacy = rule_outcome(windsor, &samples, &defaults, SampleRule::Legacy, 2);
+        let touches = rule_outcome(windsor, &samples, &defaults, comparison, 2);
         assert_eq!((legacy.relevant, legacy.usable), (0, false));
         assert_eq!(legacy.severity, Severity::GoodService);
         assert_eq!((touches.relevant, touches.usable), (4, true));
@@ -7692,5 +7814,366 @@ mod period_bounds_pinning_tests {
             );
             assert_eq!(period_bounds(&range), Ok(expected), "{from} to {to}");
         }
+    }
+}
+
+/// `MIN_AFFECTED_TRAINS`: a live-board status needs at least that many
+/// affected trains; incident and TRUST statuses are left alone.
+#[cfg(test)]
+mod min_affected_tests {
+    use super::*;
+
+    const DEFAULT_MIN: usize = crate::sample_filter::DEFAULT_MIN_AFFECTED_TRAINS;
+
+    fn alton() -> LineDefinition {
+        ds_lines::embedded()
+            .expect("the embedded catalogue loads")
+            .0
+            .into_iter()
+            .find(|l| l.id == "swr-alton")
+            .expect("swr-alton is catalogued")
+    }
+
+    fn train(delay_minutes: i32, is_cancelled: bool) -> StationDeparture {
+        StationDeparture {
+            mode: None,
+            service_id: "svc".to_string(),
+            operator: "SW".to_string(),
+            destination_crs: "AON".to_string(),
+            scheduled: "10:00".to_string(),
+            estimated: "10:00".to_string(),
+            is_cancelled,
+            delay_minutes,
+            cancel_reason: None,
+            delay_reason: None,
+            headcode: None,
+            skipped_stations: vec![],
+            platform: None,
+            planned_platform: None,
+            rsid: None,
+            calling_points: Vec::new(),
+        }
+    }
+
+    /// `total` trains on Alton's board: `delayed` late, `cancelled`
+    /// cancelled, the rest on time.
+    fn board(total: usize, delayed: usize, cancelled: usize) -> HashMap<String, StationSample> {
+        let departures = (0..total)
+            .map(|i| {
+                if i < delayed {
+                    train(10, false)
+                } else if i < delayed + cancelled {
+                    train(0, true)
+                } else {
+                    train(0, false)
+                }
+            })
+            .collect();
+        HashMap::from([(
+            "AHT".to_string(),
+            StationSample {
+                crs: "AHT".to_string(),
+                polled_at: Utc::now(),
+                departures,
+            },
+        )])
+    }
+
+    fn infer(
+        samples: &HashMap<String, StationSample>,
+        min_affected: usize,
+    ) -> (LineStatus, Option<Severity>) {
+        infer_from_samples_gated(
+            &alton(),
+            samples,
+            &Defaults::default(),
+            SampleRule::Legacy,
+            min_affected,
+        )
+    }
+
+    #[test]
+    fn one_affected_train_in_a_small_sample_is_good_service() {
+        for total in [3, 4, 5, 10] {
+            for (delayed, cancelled) in [(1, 0), (0, 1)] {
+                let samples = board(total, delayed, cancelled);
+                let (old, none) = infer(&samples, 1);
+                assert_eq!(none, None);
+                let (status, held_back) = infer(&samples, DEFAULT_MIN);
+                assert_eq!(status.severity, Severity::GoodService, "{total} trains");
+                assert_eq!(status.reason, "Good Service");
+                assert!(status.disruption.is_none());
+                assert_eq!(status.sample_stats.expect("stats").total, total);
+                // Counted exactly when the rate rules alone would report it.
+                assert_eq!(
+                    held_back,
+                    (old.severity != Severity::GoodService).then_some(old.severity),
+                    "{total} trains, {delayed} delayed, {cancelled} cancelled"
+                );
+            }
+        }
+        // The small samples are the ones the rates alone would report.
+        assert_eq!(infer(&board(3, 1, 0), 1).0.severity, Severity::MinorDelays);
+        assert_ne!(infer(&board(3, 0, 1), 1).0.severity, Severity::GoodService);
+        assert_ne!(infer(&board(4, 1, 0), 1).0.severity, Severity::GoodService);
+    }
+
+    #[test]
+    fn two_affected_trains_follow_the_rate_rules() {
+        for (delayed, cancelled) in [(2, 0), (0, 2), (1, 1)] {
+            let samples = board(3, delayed, cancelled);
+            let (old, _) = infer(&samples, 1);
+            let (status, held_back) = infer(&samples, DEFAULT_MIN);
+            assert_ne!(status.severity, Severity::GoodService);
+            assert_eq!(status.severity, old.severity);
+            assert_eq!(status.reason, old.reason);
+            assert_eq!(held_back, None);
+        }
+        assert_eq!(
+            infer(&board(3, 2, 0), DEFAULT_MIN).0.severity,
+            Severity::SevereDelays
+        );
+    }
+
+    #[test]
+    fn a_cancelled_train_counts_as_affected() {
+        // One delayed plus one cancelled is two affected trains.
+        let samples = board(4, 1, 1);
+        let (status, held_back) = infer(&samples, DEFAULT_MIN);
+        assert_ne!(status.severity, Severity::GoodService);
+        assert_eq!(held_back, None);
+        // A lone cancellation is not.
+        let (lone, held_back) = infer(&board(4, 0, 1), DEFAULT_MIN);
+        assert_eq!(lone.severity, Severity::GoodService);
+        assert!(held_back.is_some());
+    }
+
+    #[test]
+    fn a_delayed_train_that_also_skips_a_stop_is_one_train() {
+        let mut samples = board(3, 1, 0);
+        samples.get_mut("AHT").unwrap().departures[0].skipped_stations = vec!["WOK".to_string()];
+        let (old, _) = infer(&samples, 1);
+        assert_eq!(old.sample_stats.as_ref().expect("stats").skipped, 1);
+        assert_ne!(old.severity, Severity::GoodService);
+        let (status, held_back) = infer(&samples, DEFAULT_MIN);
+        assert_eq!(status.severity, Severity::GoodService);
+        assert!(held_back.is_some());
+    }
+
+    #[test]
+    fn a_minimum_of_one_is_the_old_rate_only_rule() {
+        let defaults = Defaults::default();
+        let line = alton();
+        for total in 3..=10 {
+            for delayed in 0..=total {
+                for cancelled in 0..=(total - delayed) {
+                    let samples = board(total, delayed, cancelled);
+                    let counts = infer(&samples, 1).0.sample_stats.expect("stats");
+                    let (want, reason) = classify_stats(
+                        &counts,
+                        &thresholds_for(&defaults, &line.severity_overrides),
+                    );
+                    let (status, held_back) = infer(&samples, 1);
+                    assert_eq!(status.severity, want, "{total}/{delayed}/{cancelled}");
+                    if want != Severity::GoodService {
+                        assert!(status.reason.starts_with(&reason));
+                    }
+                    assert_eq!(held_back, None);
+                    // And never reports anything the rates alone would not.
+                    let (gated, _) = infer(&samples, DEFAULT_MIN);
+                    assert!(
+                        gated.severity == want || gated.severity == Severity::GoodService,
+                        "{total}/{delayed}/{cancelled}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn incident_loaded() -> LoadedIncident {
+        LoadedIncident {
+            message: IncidentMessage {
+                incident_id: "SWR-5".to_string(),
+                summary: "Minor delays on Alton line".to_string(),
+                description: "A points failure at Alton is causing minor delays.".to_string(),
+                operators: vec!["SW".to_string()],
+                affected_stations: vec!["AON".to_string()],
+                priority: 0,
+                validity: vec![],
+                is_planned: false,
+                is_cleared: false,
+            },
+            active_since: Utc::now(),
+            extracted_periods: None,
+        }
+    }
+
+    fn run(
+        samples: &HashMap<String, StationSample>,
+        incidents: &[LoadedIncident],
+        min_affected: usize,
+    ) -> LineStatusReport {
+        let lines: HashMap<String, LineDefinition> = ds_lines::embedded()
+            .expect("the embedded catalogue loads")
+            .0
+            .into_iter()
+            .map(|l| (l.id.clone(), l))
+            .collect();
+        let registry = SegmentRegistry::new(&lines);
+        aggregate_at(
+            &lines,
+            incidents,
+            samples,
+            &registry,
+            &Defaults::default(),
+            &StationGazetteer::default(),
+            &SampleRelevance::default().with_min_affected_trains(min_affected),
+            Utc::now(),
+        )
+        .remove("swr-alton")
+        .expect("swr-alton reports")
+    }
+
+    #[test]
+    fn incident_driven_statuses_are_unchanged_by_the_minimum() {
+        let incidents = [incident_loaded()];
+        let no_samples = run(&HashMap::new(), &incidents, DEFAULT_MIN);
+        let incident_severity = no_samples.worst_severity();
+        assert_ne!(incident_severity, Severity::GoodService);
+        // Samples that do not escalate at all agree whatever the minimum.
+        let calm = board(4, 0, 0);
+        assert_eq!(
+            run(&calm, &incidents, 1).worst_severity(),
+            run(&calm, &incidents, DEFAULT_MIN).worst_severity()
+        );
+        // A lone cancellation leaves the incident's status as the incident
+        // says, with the stats still attached.
+        let lone = board(3, 0, 1);
+        let new = run(&lone, &incidents, DEFAULT_MIN);
+        assert_eq!(new.worst_severity(), incident_severity);
+        assert!(!new.statuses[0].reason.contains("live samples show"));
+        assert!(new.statuses[0].sample_stats.is_some());
+        // Two cancellations escalate under both.
+        let pair = board(3, 0, 2);
+        assert_eq!(
+            run(&pair, &incidents, DEFAULT_MIN).worst_severity(),
+            run(&pair, &incidents, 1).worst_severity()
+        );
+    }
+
+    #[test]
+    fn live_stats_escalate_a_milder_incident_status_only_from_two_affected_trains() {
+        let defaults = Defaults::default();
+        let stats_of = |samples: &HashMap<String, StationSample>| {
+            infer(samples, 1).0.sample_stats.expect("stats")
+        };
+        // Information is the incident's status; one cancelled train of
+        // three is Reduced Service by the rates, which outranks it.
+        let one = stats_of(&board(3, 0, 1));
+        let (severity, note, held_back) =
+            escalate_from_sample_stats(Severity::Information, &one, &defaults, 1);
+        assert_eq!(severity, Severity::ReducedService);
+        assert!(note.is_some());
+        assert_eq!(held_back, None);
+        let (severity, note, held_back) =
+            escalate_from_sample_stats(Severity::Information, &one, &defaults, DEFAULT_MIN);
+        assert_eq!(severity, Severity::Information);
+        assert_eq!(note, None);
+        assert_eq!(held_back, Some(Severity::ReducedService));
+        // Nothing is held back when the incident already outranks it.
+        let (severity, _, held_back) =
+            escalate_from_sample_stats(Severity::SevereDelays, &one, &defaults, DEFAULT_MIN);
+        assert_eq!((severity, held_back), (Severity::SevereDelays, None));
+        // Two affected trains escalate as before.
+        let two = stats_of(&board(3, 0, 2));
+        let (severity, note, held_back) =
+            escalate_from_sample_stats(Severity::Information, &two, &defaults, DEFAULT_MIN);
+        assert_ne!(severity, Severity::Information);
+        assert!(note.is_some());
+        assert_eq!(held_back, None);
+    }
+
+    #[test]
+    fn full_coverage_stats_are_not_gated() {
+        // TRUST-based statistics take the unchanged classify_stats path.
+        let stats = SampleStats {
+            total: 3,
+            delayed: 1,
+            cancelled: 0,
+            skipped: 0,
+            avg_delay_minutes: 10.0,
+        };
+        let (severity, _) = classify_stats(&stats, &Defaults::default());
+        assert_eq!(severity, Severity::MinorDelays);
+    }
+
+    #[test]
+    fn shadow_outcomes_for_both_rules_use_the_same_gate() {
+        let line = alton();
+        let samples = board(3, 1, 0);
+        let defaults = Defaults::default();
+        for min in [1, DEFAULT_MIN] {
+            let legacy = rule_outcome(&line, &samples, &defaults, SampleRule::Legacy, min);
+            let touches = rule_outcome(
+                &line,
+                &samples,
+                &defaults,
+                SampleRule::Touches(&HashMap::new()),
+                min,
+            );
+            assert_eq!(legacy.severity, touches.severity, "min {min}");
+        }
+        assert_eq!(
+            rule_outcome(&line, &samples, &defaults, SampleRule::Legacy, 1).severity,
+            Severity::MinorDelays
+        );
+        assert_eq!(
+            rule_outcome(&line, &samples, &defaults, SampleRule::Legacy, DEFAULT_MIN).severity,
+            Severity::GoodService
+        );
+    }
+
+    #[test]
+    fn the_suppression_counter_is_registered_at_zero_and_counts_held_back_reports() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            SuppressedReports::default().record_metrics();
+            let before = handle.render();
+            for severity in [
+                "part_suspended",
+                "reduced_service",
+                "severe_delays",
+                "minor_delays",
+            ] {
+                assert!(
+                    before.contains(&format!(
+                        "distant_signal_aggregator_single_train_reports_suppressed_total{{severity=\"{severity}\"}} 0"
+                    )),
+                    "{before}"
+                );
+            }
+            run(&board(3, 1, 0), &[], DEFAULT_MIN);
+            run(&board(3, 1, 0), &[], 1);
+        });
+        let text = handle.render();
+        assert!(
+            text.contains(
+                "distant_signal_aggregator_single_train_reports_suppressed_total{severity=\"minor_delays\"} 1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn suppressed_reports_tally_by_severity() {
+        let mut tally = SuppressedReports::default();
+        tally.add(Some(Severity::SevereDelays));
+        tally.add(Some(Severity::SevereDelays));
+        tally.add(Some(Severity::ReducedService));
+        tally.add(None);
+        assert_eq!(tally.count(Severity::SevereDelays), 2);
+        assert_eq!(tally.count(Severity::ReducedService), 1);
+        assert_eq!(tally.count(Severity::MinorDelays), 0);
     }
 }
