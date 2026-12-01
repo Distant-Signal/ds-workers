@@ -356,6 +356,7 @@ mod tests {
         samples.insert(
             crs.to_string(),
             StationSample {
+                truncated_to: None,
                 crs: crs.to_string(),
                 polled_at: Utc::now(),
                 departures,

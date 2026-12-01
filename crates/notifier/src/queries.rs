@@ -1776,6 +1776,9 @@ pub(crate) async fn station_sample_for_crs(
     };
     let departures_json: serde_json::Value = row.try_get("departures")?;
     Ok(Some(common::StationSample {
+        // A truncated board (`truncated_to`) is treated as a normal board for now;
+        // the column is not read until the migration is pinned.
+        truncated_to: None,
         crs: row.try_get("crs")?,
         polled_at: row.try_get("polled_at")?,
         departures: serde_json::from_value(departures_json)?,

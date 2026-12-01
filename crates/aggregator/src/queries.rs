@@ -190,6 +190,9 @@ fn station_sample_from_row(row: &sqlx::postgres::PgRow) -> Result<(String, Stati
     let crs: String = row.try_get("crs")?;
     let departures_json: serde_json::Value = row.try_get("departures")?;
     let sample = StationSample {
+        // A truncated board (`truncated_to`) is treated as a normal board for now;
+        // the column is not read until the migration is pinned.
+        truncated_to: None,
         crs: crs.clone(),
         polled_at: row.try_get("polled_at")?,
         departures: serde_json::from_value(departures_json)?,
@@ -2959,6 +2962,7 @@ mod tests {
         let samples: HashMap<String, StationSample> = HashMap::from([(
             "AHT".to_string(),
             StationSample {
+                truncated_to: None,
                 crs: "AHT".to_string(),
                 polled_at: Utc::now(),
                 departures: vec![
