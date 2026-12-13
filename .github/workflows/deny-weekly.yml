@@ -1,0 +1,32 @@
+name: Weekly cargo deny
+
+# cargo-deny on main every Monday, so advisory and yanked-crate drift in the
+# RustSec database shows up here (a red run on main) before an unrelated pull
+# request trips on it. Distant-Signal/ci's rust-ci.yml with `only-cargo-deny`
+# runs the same job as ci.yml's `rust / cargo deny check`: bans, licences,
+# sources, advisories and the dated-ignore check. Schedule and manual runs
+# only, so it never blocks a pull request. The daily OSV scan of the
+# lockfiles is distant-signal's dependency-scan-all.yml; this is the
+# cargo-deny view of the same drift. 06:17 UTC is an arbitrary off-peak slot.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: deny-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    uses: Distant-Signal/ci/.github/workflows/rust-ci.yml@d27bb868e9815d0b6c258e83242acf022329e4da # main
+    with:
+      # renovate: datasource=rust-version depName=rust
+      toolchain: 1.99.0
+      # Unused by the cargo-deny job; the input is required.
+      msrv: 1.88.0
+      only-cargo-deny: true
