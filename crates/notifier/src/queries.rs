@@ -734,6 +734,82 @@ async fn subscriber_stop_delays(
         .collect())
 }
 
+/// SQL (a boolean, never NULL) for "this leg is finished" on train `$1`
+/// (DS-955): the train reported an ARRIVAL at `dest` (`loc_crs`, trimmed and
+/// case-folded, `actual_timestamp <= now()`, as the api's
+/// `travel_order::train_arrived_sql`) later than its earliest DEPARTURE from
+/// `origin`; or `recorded` (`final_recorded_at`) is set and `service_date`
+/// is before London's today. The arguments are SQL expressions over the
+/// caller's own aliases, never user input.
+fn leg_finished_sql(origin: &str, dest: &str, service_date: &str, recorded: &str) -> String {
+    format!(
+        "(COALESCE(EXISTS (SELECT 1 FROM train_movement_events a \
+                  WHERE a.trains_id = $1 AND a.event_type = 'ARRIVAL' \
+                    AND UPPER(BTRIM(a.loc_crs)) = UPPER(BTRIM({dest})) \
+                    AND a.actual_timestamp <= now() \
+                    AND a.actual_timestamp > (SELECT MIN(d.actual_timestamp) \
+                          FROM train_movement_events d \
+                          WHERE d.trains_id = $1 AND d.event_type = 'DEPARTURE' \
+                            AND UPPER(BTRIM(d.loc_crs)) = UPPER(BTRIM({origin})))), FALSE) \
+          OR COALESCE(({recorded}) IS NOT NULL \
+                      AND ({service_date}) < (now() AT TIME ZONE 'Europe/London')::date, FALSE))"
+    )
+}
+
+/// The subscribers of train `trains_id` still to be told about it: one per
+/// user, none whose legs are all finished (see [`candidates_for_trains_id`]).
+async fn live_subscribers(pool: &PgPool, trains_id: i64) -> anyhow::Result<Vec<Subscriber>> {
+    // One subscriber per USER, not per subscription: a user can hold two
+    // live subscriptions on one physical train (a pin tracked on its own
+    // that resolved to the same train as one of their journey legs), and
+    // one train's delay must reach them once. The journey leg's
+    // subscription wins, as `GET /Train/mine` folds the other into the
+    // journey too (`TrackedTrainListItem::journey_ids`); then the oldest,
+    // so the choice, and the cooldown state it reads, stays put.
+    let leg_done = leg_finished_sql(
+        "COALESCE(jl.origin_crs, ts.pin_origin_crs)",
+        "COALESCE(jl.destination_crs, ts.pin_destination_crs)",
+        "jl.service_date",
+        "jl.final_recorded_at",
+    );
+    let pin_done = leg_finished_sql(
+        "ts.pin_origin_crs",
+        "ts.pin_destination_crs",
+        "ts.service_date",
+        "NULL::timestamptz",
+    );
+    let subscribers: Vec<Subscriber> = sqlx::query_as(&format!(
+        "SELECT s.id, s.public_id, s.user_id, s.stop_crs, s.train_delay, s.train_cancel, \
+                s.delay_threshold_minutes \
+         FROM (SELECT DISTINCT ON (ts.user_id) ts.id, ts.public_id, ts.user_id, \
+                COALESCE((SELECT jl.destination_crs FROM journey_legs jl \
+                          WHERE jl.train_subscription_id = ts.id AND NOT {leg_done} \
+                          ORDER BY jl.id LIMIT 1), \
+                         ts.pin_destination_crs) AS stop_crs, \
+                COALESCE(np.train_delay, TRUE) AS train_delay, \
+                COALESCE(np.train_cancel, TRUE) AS train_cancel, \
+                np.delay_threshold_minutes, \
+                CASE WHEN EXISTS (SELECT 1 FROM journey_legs jl \
+                                  WHERE jl.train_subscription_id = ts.id) \
+                     THEN NOT EXISTS (SELECT 1 FROM journey_legs jl \
+                                      WHERE jl.train_subscription_id = ts.id \
+                                        AND NOT {leg_done}) \
+                     ELSE {pin_done} END AS finished \
+         FROM train_subscriptions ts \
+         LEFT JOIN notification_preferences np ON np.user_id = ts.user_id \
+         WHERE ts.trains_id = $1 AND ts.notifications_enabled \
+           AND (np.user_id IS NULL OR np.train_delay OR np.train_cancel) \
+         ORDER BY ts.user_id, \
+                  EXISTS (SELECT 1 FROM journey_legs jl WHERE jl.train_subscription_id = ts.id) DESC, \
+                  ts.id) s \
+         WHERE NOT s.finished"
+    ))
+    .bind(trains_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(subscribers)
+}
+
 /// The per-`trains_id` candidate-building body Task 12's `poll_train_candidates`
 /// already had, extracted so Task 18's forward-queue cycle can reuse it
 /// without a second, divergent copy of the cooldown/escalation lookup. One
@@ -755,13 +831,29 @@ async fn subscriber_stop_delays(
 /// necessary half of that fix: without it, a deactivated subscription
 /// would still show up here and get notified exactly as before.
 ///
-/// A subscriber whose train has already reported ARRIVAL (or DEPARTURE) at
-/// their own stop, or whose leg's outcome the api already recorded
-/// (`journey_legs.final_recorded_at`), has finished that ride: the train's
-/// later cancellation, delay or early termination is not theirs, so they
-/// get no candidate (DS-955). The check follows the one subscription picked
-/// per user, so a pin on the same train cannot revive the push. A stop
-/// the train has not reported at yet is never suppressed.
+/// A rider whose every leg on this train is finished gets no candidate
+/// (DS-955): the train's later cancellation, delay or early termination is
+/// not theirs. A leg is finished ([`leg_finished_sql`]) once the train has
+/// reported an ARRIVAL at the leg's destination AFTER its first DEPARTURE
+/// from the leg's origin (so a loop service, or a stop called twice, is not
+/// finished by an earlier visit, and a train with no origin report yet is
+/// never finished), or once the api recorded the leg's outcome
+/// (`journey_legs.final_recorded_at`) and its service date has passed. The
+/// recorded outcome alone is not trusted on the day: the api's sweep may
+/// record a loop leg right after the origin departure. For a single-leg
+/// subscription the recorded outcome is nearly redundant with the arrival
+/// (it adds the case where the destination comes from the train's own
+/// route, `trains.destination_crs`, once the day is over). One
+/// subscription can carry several legs (the api reuses a subscription per
+/// user and train): it stays live until the last is finished, and the delay
+/// is judged at the first unfinished leg's destination. A subscription with
+/// no leg is a pin, judged as one leg on its pin stops. The check runs after
+/// the one-subscription-per-user pick, so a finished leg drops the user and
+/// a pin on the same train cannot revive the push (the user would otherwise
+/// be pushed twice for one ride, once per subscription). A delay that first
+/// crosses the threshold on the arrival report itself is not pushed: the
+/// rider is already there, and an "arrived N minutes late" message belongs
+/// on an explicit Delay Repay path.
 ///
 /// Per-user settings (DS-153, `notification_preferences`): each subscriber's
 /// own `delay_threshold_minutes` replaces `delay_threshold_minutes` (the
@@ -792,44 +884,7 @@ pub(crate) async fn candidates_for_trains_id(
     let service_date: Option<chrono::NaiveDate> = current.try_get("service_date")?;
     let train = train_uid.zip(service_date);
 
-    // One subscriber per USER, not per subscription: a user can hold two
-    // live subscriptions on one physical train (a pin tracked on its own
-    // that resolved to the same train as one of their journey legs), and
-    // one train's delay must reach them once. The journey leg's
-    // subscription wins, as `GET /Train/mine` folds the other into the
-    // journey too (`TrackedTrainListItem::journey_ids`); then the oldest,
-    // so the choice, and the cooldown state it reads, stays put.
-    let subscribers: Vec<Subscriber> = sqlx::query_as(
-        "SELECT s.id, s.public_id, s.user_id, s.stop_crs, s.train_delay, s.train_cancel, \
-                s.delay_threshold_minutes \
-         FROM (SELECT DISTINCT ON (ts.user_id) ts.id, ts.public_id, ts.user_id, \
-                COALESCE((SELECT jl.destination_crs FROM journey_legs jl \
-                          WHERE jl.train_subscription_id = ts.id \
-                          ORDER BY jl.id LIMIT 1), \
-                         ts.pin_destination_crs) AS stop_crs, \
-                COALESCE(np.train_delay, TRUE) AS train_delay, \
-                COALESCE(np.train_cancel, TRUE) AS train_cancel, \
-                np.delay_threshold_minutes, \
-                EXISTS (SELECT 1 FROM journey_legs jl \
-                        WHERE jl.train_subscription_id = ts.id \
-                          AND jl.final_recorded_at IS NOT NULL) AS leg_recorded \
-         FROM train_subscriptions ts \
-         LEFT JOIN notification_preferences np ON np.user_id = ts.user_id \
-         WHERE ts.trains_id = $1 AND ts.notifications_enabled \
-           AND (np.user_id IS NULL OR np.train_delay OR np.train_cancel) \
-         ORDER BY ts.user_id, \
-                  EXISTS (SELECT 1 FROM journey_legs jl WHERE jl.train_subscription_id = ts.id) DESC, \
-                  ts.id) s \
-         WHERE NOT s.leg_recorded \
-           AND NOT (s.stop_crs IS NOT NULL AND EXISTS ( \
-                 SELECT 1 FROM train_movement_events tme \
-                 WHERE tme.trains_id = $1 \
-                   AND tme.event_type IN ('ARRIVAL', 'DEPARTURE') \
-                   AND UPPER(BTRIM(tme.loc_crs)) = UPPER(BTRIM(s.stop_crs))))",
-    )
-    .bind(trains_id)
-    .fetch_all(pool)
-    .await?;
+    let subscribers = live_subscribers(pool, trains_id).await?;
     let delays = subscriber_stop_delays(
         pool,
         trains_id,
@@ -5468,63 +5523,22 @@ mod tests {
         .await
         .expect("record B's leg outcome");
 
-        async fn set_state(pool: &PgPool, trains_id: i64, status: &str, delay: i32) {
-            sqlx::query("DELETE FROM train_current_state WHERE trains_id = $1")
-                .bind(trains_id)
-                .execute(pool)
-                .await
-                .expect("clear state");
-            sqlx::query(
-                "INSERT INTO train_current_state (trains_id, status, delay_minutes) \
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(trains_id)
-            .bind(status)
-            .bind(delay)
-            .execute(pool)
-            .await
-            .expect("seed state");
-        }
-        async fn users(pool: &PgPool, trains_id: i64) -> Vec<String> {
-            let mut users: Vec<String> = candidates_for_trains_id(pool, trains_id, 15)
-                .await
-                .expect("candidates_for_trains_id")
-                .into_iter()
-                .map(|c| c.user_id)
-                .collect();
-            users.sort();
-            users
-        }
-        async fn event(pool: &PgPool, trains_id: i64, kind: &str, crs: &str) {
-            sqlx::query(
-                "INSERT INTO train_movement_events \
-                    (trains_id, dedup_key, msg_type, event_type, loc_crs, raw_body) \
-                 VALUES ($1, $2, '0003', $3, $4, '{}'::jsonb)",
-            )
-            .bind(trains_id)
-            .bind(format!("test-leg-done-{kind}-{crs}"))
-            .bind(kind)
-            .bind(crs)
-            .execute(pool)
-            .await
-            .expect("seed movement event");
-        }
-
         // Control: before the train reaches MKC, a cancellation and a delay
         // both reach A and C. B's leg is recorded, so it is already done.
         set_state(&pool, trains_id, "cancelled", 0).await;
-        let before_cancel = users(&pool, trains_id).await;
+        let before_cancel = candidate_users(&pool, trains_id).await;
         set_state(&pool, trains_id, "en_route", 20).await;
-        let before_delay = users(&pool, trains_id).await;
+        let before_delay = candidate_users(&pool, trains_id).await;
         // Reporting at another station (Watford) is not arriving at MKC.
-        event(&pool, trains_id, "ARRIVAL", "WFJ").await;
-        let after_other_stop = users(&pool, trains_id).await;
+        event(&pool, trains_id, "DEPARTURE", "EUS", 60).await;
+        event(&pool, trains_id, "ARRIVAL", "WFJ", 40).await;
+        let after_other_stop = candidate_users(&pool, trains_id).await;
 
         // ARRIVAL at MKC: A is home; C still rides.
-        event(&pool, trains_id, "ARRIVAL", "MKC").await;
-        let after_arrival_delay = users(&pool, trains_id).await;
+        event(&pool, trains_id, "ARRIVAL", "MKC", 20).await;
+        let after_arrival_delay = candidate_users(&pool, trains_id).await;
         set_state(&pool, trains_id, "cancelled", 0).await;
-        let after_arrival_cancel = users(&pool, trains_id).await;
+        let after_arrival_cancel = candidate_users(&pool, trains_id).await;
 
         sqlx::query("DELETE FROM train_movement_events WHERE trains_id = $1")
             .bind(trains_id)
@@ -5575,6 +5589,226 @@ mod tests {
         assert_eq!(
             after_arrival_cancel, c_only,
             "no cancellation push after A's arrival"
+        );
+    }
+
+    async fn set_state(pool: &PgPool, trains_id: i64, status: &str, delay: i32) {
+        sqlx::query("DELETE FROM train_current_state WHERE trains_id = $1")
+            .bind(trains_id)
+            .execute(pool)
+            .await
+            .expect("clear state");
+        sqlx::query(
+            "INSERT INTO train_current_state (trains_id, status, delay_minutes) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(trains_id)
+        .bind(status)
+        .bind(delay)
+        .execute(pool)
+        .await
+        .expect("seed state");
+    }
+
+    async fn candidate_users(pool: &PgPool, trains_id: i64) -> Vec<String> {
+        let mut users: Vec<String> = candidates_for_trains_id(pool, trains_id, 15)
+            .await
+            .expect("candidates_for_trains_id")
+            .into_iter()
+            .map(|c| c.user_id)
+            .collect();
+        users.sort();
+        users
+    }
+
+    /// A TRUST movement `minutes_ago` minutes ago.
+    async fn event(pool: &PgPool, trains_id: i64, kind: &str, crs: &str, minutes_ago: i32) {
+        sqlx::query(
+            "INSERT INTO train_movement_events \
+                (trains_id, dedup_key, msg_type, event_type, loc_crs, actual_timestamp, raw_body) \
+             VALUES ($1, $2, '0003', $3, $4, now() - make_interval(mins => $5), '{}'::jsonb)",
+        )
+        .bind(trains_id)
+        .bind(format!("test-leg-done-{kind}-{crs}-{minutes_ago}"))
+        .bind(kind)
+        .bind(crs)
+        .bind(minutes_ago)
+        .execute(pool)
+        .await
+        .expect("seed movement event");
+    }
+
+    /// A train, a user, one subscription and its legs `(origin, destination)`.
+    async fn seed_rider(
+        pool: &PgPool,
+        uid: &str,
+        user_id: &str,
+        legs: &[(&str, &str)],
+    ) -> (i64, i64) {
+        let service_date: chrono::NaiveDate = "2026-09-06".parse().unwrap();
+        let trains_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO trains (train_uid, service_date) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(uid)
+        .bind(service_date)
+        .fetch_one(pool)
+        .await
+        .expect("seed trains row");
+        sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("seed fixture user");
+        let (subscription_id,): (i64,) = sqlx::query_as(
+            "INSERT INTO train_subscriptions \
+                (user_id, service_date, pin_origin_crs, pin_scheduled_departure, trains_id, resolution_status) \
+             VALUES ($1, $2, $3, $4, $5, 'resolved') RETURNING id",
+        )
+        .bind(user_id)
+        .bind(service_date)
+        .bind(legs[0].0)
+        .bind(service_date.and_hms_opt(19, 15, 0).unwrap().and_utc())
+        .bind(trains_id)
+        .fetch_one(pool)
+        .await
+        .expect("seed subscription");
+        let (journey_id,): (i64,) =
+            sqlx::query_as("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id")
+                .bind(user_id)
+                .fetch_one(pool)
+                .await
+                .expect("seed journey");
+        for (order, (origin, destination)) in legs.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO journey_legs \
+                    (journey_id, leg_order, origin_crs, destination_crs, service_date, \
+                     train_subscription_id, match_mode) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 'manual')",
+            )
+            .bind(journey_id)
+            .bind(i32::try_from(order).unwrap() + 1)
+            .bind(origin)
+            .bind(destination)
+            .bind(service_date)
+            .bind(subscription_id)
+            .execute(pool)
+            .await
+            .expect("seed journey leg");
+        }
+        (trains_id, subscription_id)
+    }
+
+    async fn drop_rider(pool: &PgPool, trains_id: i64, user_id: &str) {
+        for sql in [
+            "DELETE FROM train_movement_events WHERE trains_id = $1",
+            "DELETE FROM train_current_state WHERE trains_id = $1",
+            "DELETE FROM train_subscriptions WHERE trains_id = $1",
+            "DELETE FROM trains WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(trains_id).execute(pool).await.ok();
+        }
+        for sql in [
+            "DELETE FROM journeys WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(user_id).execute(pool).await.ok();
+        }
+    }
+
+    /// A loop service (WAT -> KNG -> ... -> WAT, one UID) and a rider
+    /// KNG -> WAT: the first WAT departure, before they board, does not
+    /// finish the leg, even with the api's same-day recorded outcome; the
+    /// final arrival does. Then a stop called twice mid-loop (KNG).
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_loop_leg_finishes_only_at_the_final_arrival \
+                -- --ignored --test-threads=1`"]
+    async fn candidates_for_trains_id_loop_leg_finishes_only_at_the_final_arrival() {
+        let pool = connect().await;
+        let user = "TEST-LEG-LOOP-USER";
+        let (trains_id, _) = seed_rider(&pool, "TEST-LEG-LOOP-UID", user, &[("KNG", "WAT")]).await;
+        // The api's sweep recorded the leg the same (London) day.
+        sqlx::query(
+            "UPDATE journey_legs SET final_arrival_delay_minutes = 0, final_train_cancelled = FALSE, \
+                    final_recorded_at = now(), \
+                    service_date = (now() AT TIME ZONE 'Europe/London')::date \
+             WHERE journey_id IN (SELECT id FROM journeys WHERE user_id = $1)",
+        )
+        .bind(user)
+        .execute(&pool)
+        .await
+        .expect("record the leg today");
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        let mine = vec![user.to_string()];
+
+        event(&pool, trains_id, "DEPARTURE", "WAT", 90).await;
+        let at_loop_start = candidate_users(&pool, trains_id).await;
+        // The train calls at KNG on the way out, then departs with the rider.
+        event(&pool, trains_id, "ARRIVAL", "KNG", 70).await;
+        event(&pool, trains_id, "DEPARTURE", "KNG", 65).await;
+        let on_board = candidate_users(&pool, trains_id).await;
+        // Calls at the destination once mid-loop, then comes back through it.
+        event(&pool, trains_id, "ARRIVAL", "WAT", 5).await;
+        let arrived = candidate_users(&pool, trains_id).await;
+        drop_rider(&pool, trains_id, user).await;
+
+        assert_eq!(
+            at_loop_start, mine,
+            "the first WAT departure is not the rider's arrival"
+        );
+        assert_eq!(
+            on_board, mine,
+            "riding, with a same-day recorded outcome, still pushes"
+        );
+        assert!(arrived.is_empty(), "the final arrival finishes the leg");
+    }
+
+    /// One subscription, two legs (EUS -> MKC then MKC -> STG): the rider
+    /// stays live after the MKC arrival and finishes at STG. Also a leg
+    /// whose origin has no report yet is never finished.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_keeps_a_multi_leg_rider_until_the_last_leg \
+                -- --ignored --test-threads=1`"]
+    async fn candidates_for_trains_id_keeps_a_multi_leg_rider_until_the_last_leg() {
+        let pool = connect().await;
+        let user = "TEST-LEG-MULTI-USER";
+        let (trains_id, _) = seed_rider(
+            &pool,
+            "TEST-LEG-MULTI-UID",
+            user,
+            &[("EUS", "MKC"), ("MKC", "STG")],
+        )
+        .await;
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        let mine = vec![user.to_string()];
+
+        // An arrival with no origin report is not a finished ride.
+        event(&pool, trains_id, "ARRIVAL", "MKC", 30).await;
+        let no_origin_report = candidate_users(&pool, trains_id).await;
+        sqlx::query("DELETE FROM train_movement_events WHERE trains_id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .expect("clear");
+        event(&pool, trains_id, "DEPARTURE", "EUS", 60).await;
+        let before_mkc = candidate_users(&pool, trains_id).await;
+        event(&pool, trains_id, "ARRIVAL", "MKC", 30).await;
+        let after_mkc = candidate_users(&pool, trains_id).await;
+        event(&pool, trains_id, "DEPARTURE", "MKC", 28).await;
+        let riding_leg_two = candidate_users(&pool, trains_id).await;
+        event(&pool, trains_id, "ARRIVAL", "STG", 5).await;
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        let after_stg = candidate_users(&pool, trains_id).await;
+        drop_rider(&pool, trains_id, user).await;
+
+        assert_eq!(no_origin_report, mine);
+        assert_eq!(before_mkc, mine);
+        assert_eq!(after_mkc, mine, "leg 2 (MKC -> STG) is still running");
+        assert_eq!(riding_leg_two, mine, "riding leg 2");
+        assert!(
+            after_stg.is_empty(),
+            "the STG arrival finishes the last leg"
         );
     }
 
