@@ -755,6 +755,14 @@ async fn subscriber_stop_delays(
 /// necessary half of that fix: without it, a deactivated subscription
 /// would still show up here and get notified exactly as before.
 ///
+/// A subscriber whose train has already reported ARRIVAL (or DEPARTURE) at
+/// their own stop, or whose leg's outcome the api already recorded
+/// (`journey_legs.final_recorded_at`), has finished that ride: the train's
+/// later cancellation, delay or early termination is not theirs, so they
+/// get no candidate (DS-955). The check follows the one subscription picked
+/// per user, so a pin on the same train cannot revive the push. A stop
+/// the train has not reported at yet is never suppressed.
+///
 /// Per-user settings (DS-153, `notification_preferences`): each subscriber's
 /// own `delay_threshold_minutes` replaces `delay_threshold_minutes` (the
 /// default) for them, and their `train_delay`/`train_cancel` switches drop
@@ -792,21 +800,32 @@ pub(crate) async fn candidates_for_trains_id(
     // journey too (`TrackedTrainListItem::journey_ids`); then the oldest,
     // so the choice, and the cooldown state it reads, stays put.
     let subscribers: Vec<Subscriber> = sqlx::query_as(
-        "SELECT DISTINCT ON (ts.user_id) ts.id, ts.public_id, ts.user_id, \
+        "SELECT s.id, s.public_id, s.user_id, s.stop_crs, s.train_delay, s.train_cancel, \
+                s.delay_threshold_minutes \
+         FROM (SELECT DISTINCT ON (ts.user_id) ts.id, ts.public_id, ts.user_id, \
                 COALESCE((SELECT jl.destination_crs FROM journey_legs jl \
                           WHERE jl.train_subscription_id = ts.id \
                           ORDER BY jl.id LIMIT 1), \
                          ts.pin_destination_crs) AS stop_crs, \
                 COALESCE(np.train_delay, TRUE) AS train_delay, \
                 COALESCE(np.train_cancel, TRUE) AS train_cancel, \
-                np.delay_threshold_minutes \
+                np.delay_threshold_minutes, \
+                EXISTS (SELECT 1 FROM journey_legs jl \
+                        WHERE jl.train_subscription_id = ts.id \
+                          AND jl.final_recorded_at IS NOT NULL) AS leg_recorded \
          FROM train_subscriptions ts \
          LEFT JOIN notification_preferences np ON np.user_id = ts.user_id \
          WHERE ts.trains_id = $1 AND ts.notifications_enabled \
            AND (np.user_id IS NULL OR np.train_delay OR np.train_cancel) \
          ORDER BY ts.user_id, \
                   EXISTS (SELECT 1 FROM journey_legs jl WHERE jl.train_subscription_id = ts.id) DESC, \
-                  ts.id",
+                  ts.id) s \
+         WHERE NOT s.leg_recorded \
+           AND NOT (s.stop_crs IS NOT NULL AND EXISTS ( \
+                 SELECT 1 FROM train_movement_events tme \
+                 WHERE tme.trains_id = $1 \
+                   AND tme.event_type IN ('ARRIVAL', 'DEPARTURE') \
+                   AND UPPER(BTRIM(tme.loc_crs)) = UPPER(BTRIM(s.stop_crs))))",
     )
     .bind(trains_id)
     .fetch_all(pool)
@@ -5368,6 +5387,194 @@ mod tests {
                 && candidates[0].tracked_train_public_id.len() == 34,
             "the opaque id is t_ and 32 hex digits, got {}",
             candidates[0].tracked_train_public_id
+        );
+    }
+
+    /// DS-955: the train-level cancellation and delay pushes stop for a
+    /// subscriber whose train has already reported at their own stop.
+    /// Fixture: a train EUS -> STG with three subscribers: A rides EUS to
+    /// MKC, B has the same leg but its outcome is already recorded
+    /// (`journey_legs.final_recorded_at`), C rides on to STG.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_stops_once_the_train_has_reached_the_leg_destination \
+                -- --ignored --test-threads=1`"]
+    #[expect(clippy::too_many_lines, reason = "one end-to-end fixture")]
+    async fn candidates_for_trains_id_stops_once_the_train_has_reached_the_leg_destination() {
+        const USERS: [&str; 3] = [
+            "TEST-LEG-DONE-USER-A",
+            "TEST-LEG-DONE-USER-B",
+            "TEST-LEG-DONE-USER-C",
+        ];
+        let pool = connect().await;
+        let service_date: chrono::NaiveDate = "2026-09-06".parse().unwrap();
+        let trains_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO trains (train_uid, service_date) VALUES ('TEST-LEG-DONE-UID', $1) \
+             RETURNING id",
+        )
+        .bind(service_date)
+        .fetch_one(&pool)
+        .await
+        .expect("seed trains row");
+
+        let mut subscriptions = Vec::new();
+        for (user_id, destination) in USERS.iter().zip(["MKC", "MKC", "STG"]) {
+            sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("seed fixture user");
+            let (subscription_id,): (i64,) = sqlx::query_as(
+                "INSERT INTO train_subscriptions \
+                    (user_id, service_date, pin_origin_crs, pin_scheduled_departure, trains_id, resolution_status) \
+                 VALUES ($1, $2, 'EUS', $3, $4, 'resolved') RETURNING id",
+            )
+            .bind(user_id)
+            .bind(service_date)
+            .bind(service_date.and_hms_opt(19, 15, 0).unwrap().and_utc())
+            .bind(trains_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seed subscription");
+            let (journey_id,): (i64,) =
+                sqlx::query_as("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id")
+                    .bind(user_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("seed journey");
+            sqlx::query(
+                "INSERT INTO journey_legs \
+                    (journey_id, leg_order, origin_crs, destination_crs, service_date, \
+                     train_subscription_id, match_mode) \
+                 VALUES ($1, 1, 'EUS', $2, $3, $4, 'manual')",
+            )
+            .bind(journey_id)
+            .bind(destination)
+            .bind(service_date)
+            .bind(subscription_id)
+            .execute(&pool)
+            .await
+            .expect("seed journey leg");
+            subscriptions.push(subscription_id);
+        }
+        // B's outcome was recorded by the api's sweep.
+        sqlx::query(
+            "UPDATE journey_legs SET final_arrival_delay_minutes = 20, \
+                    final_train_cancelled = FALSE, final_recorded_at = now() \
+             WHERE train_subscription_id = $1",
+        )
+        .bind(subscriptions[1])
+        .execute(&pool)
+        .await
+        .expect("record B's leg outcome");
+
+        async fn set_state(pool: &PgPool, trains_id: i64, status: &str, delay: i32) {
+            sqlx::query("DELETE FROM train_current_state WHERE trains_id = $1")
+                .bind(trains_id)
+                .execute(pool)
+                .await
+                .expect("clear state");
+            sqlx::query(
+                "INSERT INTO train_current_state (trains_id, status, delay_minutes) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(trains_id)
+            .bind(status)
+            .bind(delay)
+            .execute(pool)
+            .await
+            .expect("seed state");
+        }
+        async fn users(pool: &PgPool, trains_id: i64) -> Vec<String> {
+            let mut users: Vec<String> = candidates_for_trains_id(pool, trains_id, 15)
+                .await
+                .expect("candidates_for_trains_id")
+                .into_iter()
+                .map(|c| c.user_id)
+                .collect();
+            users.sort();
+            users
+        }
+        async fn event(pool: &PgPool, trains_id: i64, kind: &str, crs: &str) {
+            sqlx::query(
+                "INSERT INTO train_movement_events \
+                    (trains_id, dedup_key, msg_type, event_type, loc_crs, raw_body) \
+                 VALUES ($1, $2, '0003', $3, $4, '{}'::jsonb)",
+            )
+            .bind(trains_id)
+            .bind(format!("test-leg-done-{kind}-{crs}"))
+            .bind(kind)
+            .bind(crs)
+            .execute(pool)
+            .await
+            .expect("seed movement event");
+        }
+
+        // Control: before the train reaches MKC, a cancellation and a delay
+        // both reach A and C. B's leg is recorded, so it is already done.
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        let before_cancel = users(&pool, trains_id).await;
+        set_state(&pool, trains_id, "en_route", 20).await;
+        let before_delay = users(&pool, trains_id).await;
+        // Reporting at another station (Watford) is not arriving at MKC.
+        event(&pool, trains_id, "ARRIVAL", "WFJ").await;
+        let after_other_stop = users(&pool, trains_id).await;
+
+        // ARRIVAL at MKC: A is home; C still rides.
+        event(&pool, trains_id, "ARRIVAL", "MKC").await;
+        let after_arrival_delay = users(&pool, trains_id).await;
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        let after_arrival_cancel = users(&pool, trains_id).await;
+
+        sqlx::query("DELETE FROM train_movement_events WHERE trains_id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM journeys WHERE user_id = ANY($1)")
+            .bind(USERS.as_slice())
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM train_current_state WHERE trains_id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM train_subscriptions WHERE trains_id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM trains WHERE id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(USERS.as_slice())
+            .execute(&pool)
+            .await
+            .ok();
+
+        let a_and_c = vec![USERS[0].to_string(), USERS[2].to_string()];
+        let c_only = vec![USERS[2].to_string()];
+        assert_eq!(
+            before_cancel, a_and_c,
+            "a cancellation before arrival pushes"
+        );
+        assert_eq!(before_delay, a_and_c, "a delay before arrival pushes");
+        assert_eq!(
+            after_other_stop, a_and_c,
+            "reaching another stop is not arriving"
+        );
+        assert_eq!(
+            after_arrival_delay, c_only,
+            "no delay push after A's arrival"
+        );
+        assert_eq!(
+            after_arrival_cancel, c_only,
+            "no cancellation push after A's arrival"
         );
     }
 

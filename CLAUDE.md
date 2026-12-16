@@ -95,6 +95,12 @@ escalation, de-escalation after a cooldown, never twice for the same rank;
 trains and skipped stops notify on escalation only. One push per user per
 train: a journey-break notice replaces that train's plain push
 (`push_queue.rs`).
+A subscriber whose train has reported ARRIVAL or DEPARTURE at their own stop
+(the leg's destination, else the pin's), or whose leg's outcome the api
+recorded (`journey_legs.final_recorded_at`), has finished that ride and gets
+no train delay or cancellation push (`candidates_for_trains_id`); a
+multi-leg journey's legs are each judged on their own train and stop.
+Nothing is suppressed before the train reports there.
 
 ## Conventions
 
