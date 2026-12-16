@@ -100,16 +100,27 @@ cancellation push (`candidates_for_trains_id`, `leg_state_ctes`). A leg is
 finished once the train reported ARRIVAL at its destination (or a DEPARTURE
 there, unless the destination is the leg's origin or the train's own
 origin, as in a loop) at or after the leg's lower bound: its origin's first
-reported DEPARTURE, else its scheduled departure (with neither, movements
-never finish it), or once the api recorded its outcome
+reported DEPARTURE, else the pin's scheduled departure (copied from the
+train's origin departure, so only for a leg starting at the train's
+origin; `journey_legs.planned_departure` is only written for untracked
+legs and is not used). With neither, movements never finish it: a mid-route
+leg whose origin departure is unreported stays live (the safe direction).
+A leg is also finished once the api recorded its outcome
 (`journey_legs.final_recorded_at`) and its service date is before London's
 yesterday. One subscription can carry several legs on a train: it stays
 live until the last is finished, and the delay is judged at, and the push
-copy names, the first unfinished leg (`leg_order`, then id). A delay that
-first crosses the threshold on the arrival report itself is not pushed (a
-Delay Repay path would carry "arrived N minutes late"). Known limitation:
-a rider boarding at the second visit of a stop the train calls at twice can
-be finished by an arrival between the visits.
+copy names, the first unfinished leg (`leg_order`, then id; `leg_order` is
+only ordered within a journey, so a subscription reused across two
+journeys compares it arbitrarily, accepted). A delay that first crosses the
+threshold on the arrival report itself is not pushed (a Delay Repay path
+would carry "arrived N minutes late"). Known limitations: a rider boarding
+at the second visit of a stop the train calls at twice can be finished by
+an arrival between the visits; with `trains.origin_crs` NULL or wrong, or a
+loop whose destination precedes the pin origin with the origin departure
+unreported and the train late, a legacy pin (no leg) can be finished before
+boarding (rare); and the reason follow-up to a sent cancellation push
+(`cancel_reason::run_reason_followup_cycle`) has no finished check, so it
+can follow a finished rider (harmless).
 
 ## Conventions
 

@@ -149,6 +149,10 @@ struct FollowupRow {
 
 /// One pass (module doc): every cancellation push still inside its window
 /// whose reason is now stored gets its one follow-up.
+///
+/// Known edge (DS-955): there is no finished check here. A follow-up to an
+/// already-sent cancellation push can go out after the rider's last leg
+/// finished, and its copy then names the first leg. Pre-existing, harmless.
 pub(crate) async fn run_reason_followup_cycle(
     pool: &PgPool,
     queue: &PushQueue<PgBackend>,

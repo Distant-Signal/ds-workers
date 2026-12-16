@@ -746,7 +746,9 @@ async fn subscriber_stop_delays(
 ///   (`sub_id`, `leg_id`, `ord` = `leg_order`, `leg_dest`, `finished`), or
 ///   one row for a subscription with no leg (a pin: `leg_id` NULL, judged
 ///   on its pin stops). Materialised, so each leg is judged once however
-///   often it is read.
+///   often it is read. `ord` is `leg_order`, which is only ordered within
+///   a journey: a subscription reused across two journeys compares it
+///   arbitrarily (accepted).
 ///
 /// A leg is `finished` when
 ///
@@ -755,14 +757,22 @@ async fn subscriber_stop_delays(
 ///    `actual_timestamp <= now()`), or a DEPARTURE there when the
 ///    destination is neither the leg's origin nor the train's own origin
 ///    (a loop must show its real ARRIVAL), at or after the leg's lower
-///    bound: its origin's first reported DEPARTURE, else the leg's
-///    scheduled departure (`journey_legs.planned_departure`, or the pin's
-///    `pin_scheduled_departure` when the leg starts at the pin's origin).
-///    With neither the leg is never finished from movements, so a loop
-///    service or a stop called twice is not finished by an earlier visit
-///    (known limitation: a rider boarding at the SECOND visit of a stop
-///    the train calls at twice can be finished by an arrival between the
-///    visits); or
+///    bound: its origin's first reported DEPARTURE, else the
+///    subscription's `pin_scheduled_departure` when the leg starts at the
+///    pin's origin. (`journey_legs.planned_departure` is only written for
+///    untracked legs, which have no subscription, so it is not used; the
+///    pin's scheduled departure is copied from the train's origin
+///    departure, so it applies only to a leg starting at the train's
+///    origin.) With neither, the leg is never finished from movements: a
+///    mid-route leg whose origin departure is unreported stays live (the
+///    safe direction), and a loop service or a stop called twice is not
+///    finished by an earlier visit. Known limitations: a rider boarding at
+///    the SECOND visit of a stop the train calls at twice can be finished
+///    by an arrival between the visits; and with `trains.origin_crs` NULL
+///    or wrong, or a loop whose destination precedes the pin origin on the
+///    route with the origin departure unreported and the train late, a
+///    legacy pin (a subscription with no leg) can be finished before it
+///    boards (rare; journey-leg subscriptions cannot hit it); or
 /// 2. the api recorded the leg's outcome (`final_recorded_at`) and the
 ///    leg's service date is before London's yesterday. The api's sweep can
 ///    record an overnight or loop leg right after the origin departure, so
@@ -789,10 +799,9 @@ fn leg_state_ctes(train: &str) -> String {
                     UPPER(BTRIM(COALESCE(jl.origin_crs, ts.pin_origin_crs))) AS o, \
                     UPPER(BTRIM(COALESCE(jl.destination_crs, ts.pin_destination_crs))) AS d, \
                     jl.service_date AS sd, jl.final_recorded_at AS rec, \
-                    COALESCE(jl.planned_departure, \
-                             CASE WHEN UPPER(BTRIM(COALESCE(jl.origin_crs, ts.pin_origin_crs))) \
-                                       = UPPER(BTRIM(ts.pin_origin_crs)) \
-                                  THEN ts.pin_scheduled_departure END) AS sched \
+                    CASE WHEN UPPER(BTRIM(COALESCE(jl.origin_crs, ts.pin_origin_crs))) \
+                              = UPPER(BTRIM(ts.pin_origin_crs)) \
+                         THEN ts.pin_scheduled_departure END AS sched \
              FROM train_subscriptions ts \
              JOIN journey_legs jl ON jl.train_subscription_id = ts.id \
              WHERE ts.trains_id = ({train}) \
@@ -1522,11 +1531,14 @@ pub(crate) struct JourneyLegContext {
 /// `create_subscription_for_train` is idempotent by `(user_id, trains_id)`,
 /// so a second leg pointing at the same `trains_id` reuses the same
 /// `train_subscriptions` row -- design spec §0.1), this query returns only
-/// the first-created leg's context, so the payload describes only one of
-/// the two legs even though both legs' owners (if different users) are
-/// notified via the existing per-trains_id fan-out. Rare, and no worse
-/// than the ambiguity already inherent in "one physical train, several
-/// subscribers" today.
+/// one leg's context (the first unfinished one by `leg_order`, then id),
+/// so the payload describes only one of the legs. `leg_order` is only
+/// ordered within a journey, so a subscription reused across two journeys
+/// compares it arbitrarily (accepted). The reason follow-up
+/// (`cancel_reason::run_reason_followup_cycle`) has no finished check: a
+/// follow-up to an already-sent cancellation push may go out after the
+/// rider's last leg finished, and its copy then names the first leg
+/// (pre-existing, harmless).
 /// [`journey_leg_for_train_subscription`]'s query. Each leg end is the
 /// leg's own code, else its pin, else its train's route
 /// (`ds_store::trains::leg_crs_sql`, DS-144), so a leg saved before its
@@ -5772,8 +5784,7 @@ mod tests {
     /// A loop service (WAT -> KNG -> ... -> WAT, one UID) and a rider
     /// KNG -> WAT: the first WAT departure, before they board, does not
     /// finish the leg, even with the api's same-day recorded outcome; the
-    /// final arrival does (and its DEPARTURE from WAT, the train's own
-    /// origin, never would).
+    /// final arrival does.
     #[tokio::test]
     #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
                 candidates_for_trains_id_loop_leg_finishes_only_at_the_final_arrival \
@@ -5945,6 +5956,68 @@ mod tests {
             "a DEPARTURE at the destination finishes a normal leg"
         );
         assert!(same_minute.is_empty(), "a same-minute hop finishes");
+    }
+
+    /// The two exclusions on a DEPARTURE at the destination: the train's own
+    /// origin, and the leg's own origin. Each is guarded alone (the other
+    /// does not hold in its case).
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_a_departure_does_not_finish_a_train_or_leg_origin \
+                -- --ignored --test-threads=1`"]
+    async fn candidates_for_trains_id_a_departure_does_not_finish_a_train_or_leg_origin() {
+        let pool = connect().await;
+        let user = "TEST-LEG-EXCL-USER";
+        let mine = vec![user.to_string()];
+
+        // The train's origin: a loop train WAT -> ... -> WAT, a rider
+        // KNG -> WAT with a scheduled bound and no report at KNG. The WAT
+        // DEPARTURE after the bound is the start of the run, not the
+        // rider's arrival; the final ARRIVAL is.
+        let (trains_id, subscription_id) =
+            seed_rider(&pool, "TEST-LEG-EXCL-UID", user, &[("KNG", "WAT")]).await;
+        sqlx::query("UPDATE trains SET origin_crs = 'WAT' WHERE id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .expect("origin");
+        sqlx::query(
+            "UPDATE train_subscriptions SET pin_scheduled_departure = now() - interval '120 minutes' \
+             WHERE id = $1",
+        )
+        .bind(subscription_id)
+        .execute(&pool)
+        .await
+        .expect("schedule");
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        event(&pool, trains_id, "DEPARTURE", "WAT", 100).await;
+        let train_origin_departure = candidate_users(&pool, trains_id).await;
+        event(&pool, trains_id, "ARRIVAL", "WAT", 5).await;
+        let final_arrival = candidate_users(&pool, trains_id).await;
+        drop_rider(&pool, trains_id, user).await;
+
+        // The leg's own origin: a leg KNG -> KNG on a train that starts
+        // at WAT. Its departure from KNG is not its arrival at KNG.
+        let (trains_id, _) = seed_rider(&pool, "TEST-LEG-EXCL-UID", user, &[("KNG", "KNG")]).await;
+        sqlx::query("UPDATE trains SET origin_crs = 'WAT' WHERE id = $1")
+            .bind(trains_id)
+            .execute(&pool)
+            .await
+            .expect("origin");
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        event(&pool, trains_id, "DEPARTURE", "KNG", 50).await;
+        let leg_origin_departure = candidate_users(&pool, trains_id).await;
+        event(&pool, trains_id, "ARRIVAL", "KNG", 5).await;
+        let leg_origin_arrival = candidate_users(&pool, trains_id).await;
+        drop_rider(&pool, trains_id, user).await;
+
+        assert_eq!(
+            train_origin_departure, mine,
+            "the train's own origin departure"
+        );
+        assert!(final_arrival.is_empty(), "the final ARRIVAL finishes");
+        assert_eq!(leg_origin_departure, mine, "the leg's own origin departure");
+        assert!(leg_origin_arrival.is_empty(), "the ARRIVAL finishes");
     }
 
     /// `final_recorded_at` is trusted only once the service date is before
