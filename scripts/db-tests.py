@@ -246,6 +246,17 @@ PASSES: Mapping[str, tuple[Step, ...]] = {
         # gives it. The rest of its suite seeds through its own pool, which
         # needs --observe; scripts/check-notifier-grants.py covers its SQL.
         per_service("notifier", "notifier", test_target="schema_gate"),
+        # The train query as that role: it reads `train_subscriptions` by
+        # column (DS-970), which the --observe pass's table-wide SELECT hides.
+        # It seeds as the owner (no role: DATABASE_URL stays the owner's) and
+        # reads through DATABASE_URL_NOTIFIER.
+        Step(
+            packages=("notifier",),
+            filters=(
+                "queries::tests::the_train_query_runs_as_the_narrowed_notifier_role",
+            ),
+            exact=True,
+        ),
     ),
 }
 
