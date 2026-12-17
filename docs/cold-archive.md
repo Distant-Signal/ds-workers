@@ -98,12 +98,17 @@ pinned table keeps the 600-day bound above: `schedule_*` is the CIF timetable
 and `darwin_*` is the Darwin Push Port feed, and neither is LDBWS data. This
 repository states no licence ceiling for either feed.
 
-**Raw TRUST messages stay on pinned live rows (decision of 2026-11-22).** The
+**Raw TRUST messages on pinned live rows (decision of 2026-11-22).** The
 journey hold keeps a pinned train's `train_movement_events` whole, including
 `raw_body`, for the journey's lifetime; nothing scrubs it while the row is
-held. The archive still strips `raw_body` from every archived movement event
-(triage decision DQ14, below), and `trust_event_backlog` keeps its 1-day
-window; neither changes.
+held. Today that keeps no message text, because `raw_body` is `{}` on every
+row: the trust-consumer (ds-ingest) parses each message into typed fields and
+does not capture the verbatim message. Keeping verbatim bodies for pinned
+trains would be a separate owner decision, since it would hold licensed TRUST
+data for longer, and a change in the ds-ingest trust-consumer. The archive
+still strips `raw_body` from every archived movement event (triage decision
+DQ14, below), and `trust_event_backlog` keeps its 1-day window; neither
+changes.
 
 Every one of these is a single anti-join against the set of bound trains
 (`PINNED_TRAINS_CTE`, evaluated once per statement from the legs, never from
@@ -165,7 +170,8 @@ chart refuses to render, if one of them is listed:
 - **`trust_event_backlog`**: its 1-day retention is a deliberate TRUST
   licensing safeguard (see `Config::trust_event_backlog_retention_days`),
   and an archived copy would defeat it.
-- **`train_movement_events.raw_body`**, the verbatim TRUST message, is
+- **`train_movement_events.raw_body`**, meant for the verbatim TRUST message
+  (today always `{}`, because the trust-consumer does not capture it), is
   stripped from every archived movement event, which keeps only the derived
   columns (event type, location, planned and actual times, variation
   status). Keeping the licensed feed's raw messages indefinitely in a bucket

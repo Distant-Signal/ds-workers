@@ -28,8 +28,9 @@
 //! - `trust_event_backlog`: its 1-day retention is a deliberate TRUST
 //!   licensing safeguard (see `Config::trust_event_backlog_retention_days`).
 //!   A copy in object storage would defeat it.
-//! - `train_movement_events.raw_body` (the verbatim TRUST message) is never
-//!   archived either, for the same reason (open-findings triage DQ14): the
+//! - `train_movement_events.raw_body` (meant for the verbatim TRUST message;
+//!   the trust-consumer stores `{}` today) is never archived either, for the
+//!   same reason (open-findings triage DQ14): the
 //!   archived movement events keep only the derived columns.
 //! - LDBWS-derived tables (`line_status_history`, the daily/half-hourly
 //!   stats and coverage stats, `station_samples`): RDM's 300-day ceiling
@@ -505,7 +506,7 @@ struct TableExport {
 const TRAINS_GROUP_EXPORTS: &[TableExport] = &[
     TableExport {
         table: "train_movement_events",
-        // Without `raw_body`, the verbatim TRUST message (triage DQ14): the
+        // Without `raw_body`, meant for the verbatim TRUST message (triage DQ14): the
         // derived columns are what history needs, and keeping the licensed
         // feed's own messages forever in a bucket is exactly what
         // `trust_event_backlog`'s 1-day window avoids for the same data.
