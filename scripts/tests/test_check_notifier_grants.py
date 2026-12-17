@@ -141,6 +141,51 @@ class NotifierGrantsTest(unittest.TestCase):
         self.assertFalse(check.has_table_select("[{privileges: S, columns: [a]}]"))
         self.assertFalse(check.has_table_select("I"))
 
+    def test_a_multi_line_attribute_does_not_hide_the_test_module(self) -> None:
+        """`#[expect(` over several lines still ends the item at its `}`."""
+        text = (
+            'fn live() { query("SELECT 1 FROM stations"); }\n'
+            "#[cfg(test)]\n"
+            "#[expect(\n"
+            "    clippy::too_many_lines,\n"
+            '    reason = "tests"\n'
+            ")]\n"
+            "mod tests {\n"
+            '    fn t() { query("SELECT 1 FROM line_status"); }\n'
+            "}\n"
+            'fn after() { query("SELECT 1 FROM users"); }\n'
+        )
+        stripped = check.strip_test_code(text)
+        self.assertIn("stations", stripped)
+        self.assertIn("users", stripped)
+        self.assertNotIn("line_status", stripped)
+
+    def test_brackets_inside_an_attribute_string_are_not_counted(self) -> None:
+        """`reason = "... [ ..."` must not leave the attribute open."""
+        text = (
+            "#[cfg(test)]\n"
+            '#[expect(clippy::too_many_lines, reason = "see [DS-1")]\n'
+            "mod tests {\n"
+            '    fn t() { query("SELECT 1 FROM line_status"); }\n'
+            "}\n"
+            'fn after() { query("SELECT 1 FROM users"); }\n'
+        )
+        stripped = check.strip_test_code(text)
+        self.assertNotIn("line_status", stripped)
+        self.assertIn("users", stripped)
+
+    def test_an_attribute_that_never_closes_fails_loudly(self) -> None:
+        """Rather than strip the rest of the file as test code."""
+        text = "#[cfg(test)]\n#[expect(\n" + "    a,\n" * 40 + "mod tests {}\n"
+        with self.assertRaises(ValueError):
+            check.strip_test_code(text)
+
+    def test_sql_comments_can_be_kept(self) -> None:
+        """`sql_comments=False` leaves a `-- ` inside a literal alone."""
+        text = 'q("SELECT 1 -- note \\\n  FROM stations");'
+        self.assertNotIn("note", check.strip_test_code(text))
+        self.assertIn("note", check.strip_test_code(text, sql_comments=False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,13 @@ class Step:
     # --test-threads=1 unless False (fake-gcs-server's tests ran in parallel).
     serial: bool = True
     env: Mapping[str, str] = field(default_factory=dict)
+    # A command run in place of a test selection (`packages` then only says
+    # which repository's share this is; no nextest, no archive). Its first
+    # word `python` is this interpreter, so the checkout's uv environment.
+    command: tuple[str, ...] | None = None
+    # With `command`: skip the step, with a note, unless this variable is set
+    # (a local run of the pass; CI sets it).
+    only_with_env: str | None = None
 
     def filterset(self) -> str:
         """Return the nextest -E expression selecting this step's binaries."""
@@ -127,6 +134,8 @@ class Step:
 
     def describe(self) -> str:
         """Return the `cargo test` command this step replaces."""
+        if self.command is not None:
+            return shlex.join(self.command)
         argv = ["cargo", "test"]
         for package in self.packages:
             argv += ["-p", package]
@@ -257,6 +266,20 @@ PASSES: Mapping[str, tuple[Step, ...]] = {
             ),
             exact=True,
         ),
+        # Every statement the notifier's code ran in the --observe pass,
+        # planned as this narrowed role: a column it lacks is refused, which
+        # the suite as an observed role (table-wide grants) cannot see
+        # (DS-970). The log is NOTIFIER_STATEMENT_LOG, which the per-service
+        # pass's script captures; docs/notifier-grant-checks.md.
+        Step(
+            packages=("notifier",),
+            command=(
+                "python",
+                "scripts/check-notifier-column-grants.py",
+                "replay",
+            ),
+            only_with_env="NOTIFIER_STATEMENT_LOG",
+        ),
     ),
 }
 
@@ -362,6 +385,25 @@ def step_env(step: Step, base: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
+def run_command(
+    name: str, number: int, step: Step, base_env: Mapping[str, str], *, dry_run: bool
+) -> int:
+    """Run a command step from the repository root; return its status."""
+    assert step.command is not None  # noqa: S101  # the caller checked
+    print(f"== {name} step {number}: {step.describe()}", flush=True)
+    if step.only_with_env and not base_env.get(step.only_with_env):
+        print(f"== skipped: {step.only_with_env} is not set", flush=True)
+        return 0
+    argv = [sys.executable if word == "python" else word for word in step.command]
+    print(f"== {shlex.join(argv)}", flush=True)
+    if dry_run:
+        return 0
+    status = subprocess.run(argv, check=False, env=base_env, cwd=ROOT).returncode  # noqa: S603  # argv built above
+    if status != 0:
+        print(f"== {name} step {number} exited {status}", flush=True)
+    return status
+
+
 def run_pass(
     name: str,
     archive: Path | None,
@@ -387,6 +429,11 @@ def run_pass(
                 if status != 0:
                     return status
         for number, step in enumerate(PASSES[name], 1):
+            if step.command is not None:
+                status = run_command(name, number, step, env_base, dry_run=dry_run)
+                if status != 0:
+                    return status
+                continue
             argv = nextest_argv(step, extracted)
             print(f"== {name} step {number}: {step.describe()}", flush=True)
             print(f"== {shlex.join(argv)}", flush=True)

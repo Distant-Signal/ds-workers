@@ -57,6 +57,10 @@ uv run --no-sync python "${CORE}/scripts/test-postgres-roles.py" --mode per-serv
   --observe api,aggregator,enricher,notifier -- uv run --no-sync scripts/db-tests.py run per-service
 ```
 
+The notifier's SQL is also replayed as its narrowed role to catch column
+privileges the `--observe`d suite cannot see (`scripts/check-notifier-column-grants.py`,
+the `narrow` pass's last step; docs/notifier-grant-checks.md).
+
 An `#[ignore]`d benchmark must return early unless its env var is set
 (Distant-Signal/ci's `check-bench-gates.py`, run by scripts-lint): the DB
 jobs run every ignored test, in debug.

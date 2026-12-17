@@ -59,9 +59,18 @@ id = "per-service"
 name = "DB tests as each service's role (Stage 0b, release D)"
 run = '''
 CORE="$(uv run --no-sync scripts/core-checkout.py)"
+# The notifier's observed run is the statement log for the column-grant check
+# (scripts/check-notifier-column-grants.py, docs/notifier-grant-checks.md): the
+# server logs every statement (bind values off) while it runs, and the narrowed
+# pass below replays the notifier role's as that narrowed role.
 echo "== DB-backed tests as each service's own role (Stage 0b)"
+uv run --no-sync scripts/check-notifier-column-grants.py log-on
 uv run --no-sync python "${CORE}/scripts/test-postgres-roles.py" --mode per-service --check-setup-job --observe api,aggregator,enricher,notifier -- \
   uv run --no-sync scripts/db-tests.py run per-service --archive-file "${DB_TESTS_ARCHIVE}" --extract-to "${GITHUB_WORKSPACE}"
+NOTIFIER_STATEMENT_LOG="${RUNNER_TEMP}/postgres-statements.log"
+export NOTIFIER_STATEMENT_LOG
+uv run --no-sync scripts/check-notifier-column-grants.py capture --out "${NOTIFIER_STATEMENT_LOG}"
+uv run --no-sync scripts/check-notifier-column-grants.py log-off
 
 echo "== Release D's narrowed roles (api, aggregator, enricher, notifier)"
 uv run --no-sync python "${CORE}/scripts/test-postgres-roles.py" --mode per-service --narrow api,aggregator,enricher,notifier -- \
