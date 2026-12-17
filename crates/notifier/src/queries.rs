@@ -808,7 +808,8 @@ fn leg_state_ctes(train: &str) -> String {
              UNION ALL \
              SELECT ts.id, NULL::bigint, 0, NULL::text, \
                     UPPER(BTRIM(ts.pin_origin_crs)), UPPER(BTRIM(ts.pin_destination_crs)), \
-                    ts.service_date, NULL::timestamptz, ts.pin_scheduled_departure \
+                    (SELECT t.service_date FROM trains t WHERE t.id = ts.trains_id), \
+                    NULL::timestamptz, ts.pin_scheduled_departure \
              FROM train_subscriptions ts \
              WHERE ts.trains_id = ({train}) \
                AND NOT EXISTS (SELECT 1 FROM journey_legs jl \
@@ -5507,6 +5508,75 @@ mod tests {
             "the opaque id is t_ and 32 hex digits, got {}",
             candidates[0].tracked_train_public_id
         );
+    }
+
+    /// DS-970: the train query reads only columns the notifier's own role is
+    /// granted. `train_subscriptions` is column-granted to it (`service_date`
+    /// is INSERT-only), and Postgres reports a missing column privilege as
+    /// "permission denied for table `train_subscriptions`", which stopped every
+    /// train push once the finished-leg check selected `ts.service_date`.
+    /// The other DB tests seed and read through one pool (the owner, or an
+    /// `--observe`d role with table-wide SELECT), so none could see it: this
+    /// seeds as `DATABASE_URL` and reads as `DATABASE_URL_NOTIFIER`, which
+    /// the narrowed per-service run (`--narrow notifier`, no `--observe`)
+    /// sets to the role holding exactly ds-core's grants. Skipped where
+    /// that variable is unset (the superuser and owner passes).
+    #[tokio::test]
+    #[ignore = "requires a live database; run under ds-core's scripts/test-postgres-roles.py \
+                --mode per-service --narrow notifier (DATABASE_URL_NOTIFIER)"]
+    async fn the_train_query_runs_as_the_narrowed_notifier_role() {
+        let Ok(notifier_url) = std::env::var("DATABASE_URL_NOTIFIER") else {
+            eprintln!("DATABASE_URL_NOTIFIER is unset: not a per-service run, skipping");
+            return;
+        };
+        let owner = connect().await;
+        let notifier = PgPoolOptions::new()
+            .connect(&notifier_url)
+            .await
+            .expect("connect as the notifier role");
+        let service_date: chrono::NaiveDate = "2026-09-06".parse().unwrap();
+        let trains_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO trains (train_uid, service_date) VALUES ('TEST-NARROW-ROLE-UID', $1) \
+             RETURNING id",
+        )
+        .bind(service_date)
+        .fetch_one(&owner)
+        .await
+        .expect("seed trains row");
+        let user_id = "TEST-NARROW-ROLE-USER";
+        sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING")
+            .bind(user_id)
+            .execute(&owner)
+            .await
+            .expect("seed fixture user");
+        // A pin with no journey leg: the finished-leg check's second branch.
+        sqlx::query(
+            "INSERT INTO train_subscriptions \
+                (user_id, service_date, pin_origin_crs, pin_scheduled_departure, trains_id, \
+                 resolution_status) \
+             VALUES ($1, $2, 'EUS', $3, $4, 'resolved')",
+        )
+        .bind(user_id)
+        .bind(service_date)
+        .bind(service_date.and_hms_opt(19, 15, 0).unwrap().and_utc())
+        .bind(trains_id)
+        .execute(&owner)
+        .await
+        .expect("seed the pin subscription");
+        sqlx::query(
+            "INSERT INTO train_current_state (trains_id, status, delay_minutes) \
+             VALUES ($1, 'en_route', 20)",
+        )
+        .bind(trains_id)
+        .execute(&owner)
+        .await
+        .expect("seed current state showing a real delay");
+
+        let candidates = candidates_for_trains_id(&notifier, trains_id, 15)
+            .await
+            .expect("the train query must run under the notifier's own grants");
+        assert_eq!(candidates.len(), 1, "the pin's rider is still to be told");
+        assert_eq!(candidates[0].user_id, user_id);
     }
 
     /// DS-955: the train-level cancellation and delay pushes stop for a
