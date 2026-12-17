@@ -14,6 +14,9 @@ the `read_shared` group used to cover (shared-train, ingest, derived and
 reference tables) needs a table-level SELECT of its own once the notifier is
 not in that group (ds-core DS-534).
 
+It cannot see COLUMN grants: scripts/check-notifier-column-grants.py replays the
+SQL the DB tests ran as the narrowed role (docs/notifier-grant-checks.md).
+
 Limits: it sees only SQL written in this crate (not the ds-core functions it
 calls: ds_store::trains, journeys, recurrence, ...), and a relation name
 only counts after one of those upper-case keywords (an optional ONLY, a
@@ -54,6 +57,10 @@ RELATION_USE = re.compile(
     r'\b(?:FROM|JOIN|INTO|UPDATE)(?:\s|\\)+(?:ONLY(?:\s|\\)+)?(?:"?public"?\.)?"?([a-z_][a-z0-9_]*)'
 )
 # A SQL line comment: `--` then a space (not a `--flag` in a message).
+# A Rust string literal's text, so a `[` or `]` inside one is not counted.
+STRING_BODY = re.compile(r'"(?:[^"\\]|\\.)*"')
+# An attribute longer than this is not one: fail rather than guess.
+MAX_ATTRIBUTE_LINES = 30
 SQL_COMMENT = re.compile(r"(?:^|(?<=\s))--(?=\s)[^\n]*")
 
 
@@ -129,10 +136,14 @@ def parse_grants(text: str) -> tuple[dict[str, Relation], bool]:
     return relations, in_group
 
 
-def strip_test_code(text: str) -> str:
-    """Drop comments and column-0 `#[cfg(test)]` items from Rust source."""
+def strip_test_code(text: str, *, sql_comments: bool = True) -> str:
+    """Drop comments and column-0 `#[cfg(test)]` items from Rust source.
+
+    `sql_comments=False` keeps SQL `--` comments, which a caller that reads
+    string literals needs: removing one can eat a literal's closing quote.
+    """
     lines = [
-        SQL_COMMENT.sub("", line)
+        SQL_COMMENT.sub("", line) if sql_comments else line
         for line in text.splitlines()
         if not line.lstrip().startswith("//")
     ]
@@ -145,8 +156,26 @@ def strip_test_code(text: str) -> str:
             continue
         i += 1
         # The item: skip to its closing line (`}` at column 0, or a `;` line).
+        # Attributes after it, some over several lines (`#[expect(` ...
+        # `)]`): skip to the line that closes each one's brackets.
         while i < len(lines) and lines[i].startswith("#["):
-            i += 1
+            depth = 0
+            start = i
+            for _ in range(MAX_ATTRIBUTE_LINES):
+                if i >= len(lines):
+                    break
+                code = STRING_BODY.sub('""', lines[i])
+                depth += code.count("[") - code.count("]")
+                i += 1
+                if depth <= 0:
+                    break
+            else:
+                msg = (
+                    f"an attribute starting at line {start + 1} does not close "
+                    f"within {MAX_ATTRIBUTE_LINES} lines: stripping test code "
+                    "would drop the rest of the file"
+                )
+                raise ValueError(msg)
         opens = i < len(lines) and "{" in lines[i] and ";" not in lines[i]
         while i < len(lines):
             done = lines[i] == "}" if opens else lines[i].rstrip().endswith((";", "}"))
