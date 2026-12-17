@@ -5535,6 +5535,9 @@ mod tests {
             .await
             .expect("connect as the notifier role");
         let service_date: chrono::NaiveDate = "2026-09-06".parse().unwrap();
+        // A rerun on a kept database must start clean: clear a previous
+        // run's rows (a failed run leaves them), then again at the end.
+        clear_narrowed_role_fixture(&owner).await;
         let trains_id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO trains (train_uid, service_date) VALUES ('TEST-NARROW-ROLE-UID', $1) \
              RETURNING id",
@@ -5572,11 +5575,30 @@ mod tests {
         .await
         .expect("seed current state showing a real delay");
 
-        let candidates = candidates_for_trains_id(&notifier, trains_id, 15)
-            .await
-            .expect("the train query must run under the notifier's own grants");
+        let candidates = candidates_for_trains_id(&notifier, trains_id, 15).await;
+        clear_narrowed_role_fixture(&owner).await;
+
+        let candidates =
+            candidates.expect("the train query must run under the notifier's own grants");
         assert_eq!(candidates.len(), 1, "the pin's rider is still to be told");
         assert_eq!(candidates[0].user_id, user_id);
+    }
+
+    /// Deletes what `the_train_query_runs_as_the_narrowed_notifier_role`
+    /// seeds, children first, so the test can run again on the same database.
+    async fn clear_narrowed_role_fixture(owner: &PgPool) {
+        for sql in [
+            "DELETE FROM train_current_state WHERE trains_id IN \
+                (SELECT id FROM trains WHERE train_uid = 'TEST-NARROW-ROLE-UID')",
+            "DELETE FROM train_subscriptions WHERE user_id = 'TEST-NARROW-ROLE-USER'",
+            "DELETE FROM trains WHERE train_uid = 'TEST-NARROW-ROLE-UID'",
+            "DELETE FROM users WHERE id = 'TEST-NARROW-ROLE-USER'",
+        ] {
+            sqlx::query(sql)
+                .execute(owner)
+                .await
+                .expect("clear the narrowed-role fixture");
+        }
     }
 
     /// DS-955: the train-level cancellation and delay pushes stop for a
