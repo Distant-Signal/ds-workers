@@ -8,7 +8,7 @@
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0387"
-ignoreUntil = 2027-02-05T00:00:00Z
+ignoreUntil = 2027-03-24T00:00:00Z
 reason = """\
 crypto-bigint 0.5.5 (operations meant to be constant-time may branch on \
 secret values, depending on the compiler and CPU; fixed in 0.7.6). Only \
@@ -20,7 +20,7 @@ push. Low risk: the only signing-time observers are push services, \
 behind network and TLS jitter far larger than any branch, and a \
 recovered VAPID key alone can't read or forge subscribers' payloads \
 (those need each subscription's p256dh/auth keys, encrypted by ece over \
-OpenSSL, not crypto-bigint). Recorded under DS-337. At expiry, take a \
-web-push release on jwt-simple >= 0.13 (or sign VAPID JWTs ourselves \
-with p256 0.14) if one exists, otherwise review again.\
+OpenSSL, not crypto-bigint). Recorded under DS-337. Renewed 2026-12-24 \
+(DS-992): replacing web-push has started. At expiry, remove this entry \
+if web-push is gone, otherwise review again.\
 """
