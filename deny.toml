@@ -16,6 +16,10 @@ all-features = true
 # which GitHub-hosted CI can reach.
 version = 2
 yanked = "deny"
+# Set explicitly: by default cargo-deny fails an unsound advisory only on a
+# direct dependency, and from 0.22 does the same for unmaintained ones.
+unsound = "all"
+unmaintained = "all"
 # Each ignore needs a reason and a `# expires YYYY-MM-DD` date (ci's
 # check-deny-ignores.py step fails an undated or expired one).
 ignore = [
@@ -38,8 +42,9 @@ ignore = [
     # The Distant-Signal Rust repositories use it for dates throughout,
     # with the sqlx, schemars and ts-rs integrations.
     # Renewed 2026-12-24 (DS-992): the move to jiff was approved and has
-    # started, but crosses every repository. Re-read at the date: remove once
-    # the move is done, else renew.
+    # started, but crosses every repository. object_store and web-push
+    # depend on chrono themselves, so the ignore stays after our own move
+    # until they drop it. Re-read at the date.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (informational, no patched version); the cross-repo move to jiff has started" }, # expires 2027-03-24
 ]
 
