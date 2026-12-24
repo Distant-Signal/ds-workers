@@ -10,6 +10,7 @@ mod aggregation;
 mod archive;
 mod archive_expiry;
 mod config;
+mod darwin_shadow;
 mod dedup;
 mod full_coverage_window;
 mod no_trains;
@@ -161,6 +162,20 @@ async fn run() -> anyhow::Result<()> {
         archive_expiry::init_metrics(expirer.settings());
         tokio::spawn(archive_expiry::expiry_loop(expirer))
     });
+    darwin_shadow::init_metrics(config.sample_source);
+    if config.sample_source == darwin_shadow::SampleSource::Shadow {
+        tracing::info!("darwin shadow sampling enabled; LDBWS still decides every line");
+        // Detached: it only reads and records, so neither its failures nor
+        // its pace touch the live loop.
+        tokio::spawn(darwin_shadow::shadow_loop(
+            pool.clone(),
+            static_lines.clone(),
+            defaults.clone(),
+            sample_filter::SampleRelevance::new(config.sample_filter_mode, &config.lines)
+                .with_min_affected_trains(config.min_affected_trains),
+            Duration::from_secs(config.poll_interval_secs),
+        ));
+    }
     let retention = tokio::spawn(retention_loop(
         pool.clone(),
         RetentionSettings::from_config(&config),

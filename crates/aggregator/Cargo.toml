@@ -33,6 +33,8 @@ zstd = "0.14"
 
 [dev-dependencies]
 async-trait = "0.1"
+# Paused time, for the shadow task's restart test.
+tokio = { version = "1.52.3", features = ["test-util"] }
 # Only the retention-step metric test; already in the tree via `common`.
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 # Only the query-count tests' `SqlxQueryCounter` layer; the binary's own
