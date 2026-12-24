@@ -696,8 +696,8 @@ async fn send_message(
 /// push key (it documents a key that doesn't match the subscription as a
 /// 403): faults of ours, which every subscription would meet at once. So
 /// `push_queue` deletes on a 401 only when the same push service has
-/// accepted a push of ours since (`push_service::AcceptedOrigins`). A 403
-/// never deletes.
+/// accepted a push for another subscription since
+/// (`push_service::AcceptedOrigins`). A 403 never deletes.
 fn classify_web_push_error(err: &web_push::WebPushError) -> SendOutcome {
     match err {
         web_push::WebPushError::EndpointNotValid(_)
@@ -712,6 +712,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::push_service::tests::refused_series;
 
     #[test]
     fn an_endpoint_is_logged_by_its_host_only() {
@@ -939,6 +940,8 @@ MyG+KKTT16anfp8nwB3M0QVuDOSRKYCrdw==
                 p256dh: TEST_P256DH.to_string(),
                 auth: TEST_AUTH.to_string(),
             };
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let local = metrics::set_default_local_recorder(&recorder);
             let sent = send_with_retries(
                 &push_http_client(),
                 &test_vapid_key(),
@@ -949,7 +952,25 @@ MyG+KKTT16anfp8nwB3M0QVuDOSRKYCrdw==
                 TEST_GENEROUS_TIMEOUT,
             )
             .await;
+            drop(local);
             assert_eq!(sent, (outcome, attempts), "status {status}");
+
+            // Every refused attempt is counted, under its own status.
+            let scrape = recorder.handle().render();
+            let counted: Vec<&str> = scrape
+                .lines()
+                .filter(|line| line.contains("push_refused_total{"))
+                .collect();
+            let label = match status {
+                201 => None,
+                500..=599 => Some("5xx".to_string()),
+                _ => Some(status.to_string()),
+            };
+            let expected: Vec<String> = label
+                .iter()
+                .map(|label| refused_series("other", label, attempts))
+                .collect();
+            assert_eq!(counted, expected, "status {status}");
         }
     }
 

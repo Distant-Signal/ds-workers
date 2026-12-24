@@ -2,50 +2,56 @@
 //! to: which of them have accepted a push from this process, and how often
 //! each kind refuses one.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 /// The push services (by origin) that have accepted a push signed with the
-/// key this process runs with, so that a 401 from one of them can be taken
-/// as being about the subscription.
+/// key this process runs with, each with the subscription it last accepted
+/// one for, so that a 401 for another subscription there can be taken as
+/// being about that subscription.
 ///
 /// A 401 can mean one subscription is bound to another VAPID key, but it is
 /// also what every subscription gets when our signing, our clock or the
 /// push service is at fault, and deleting a subscription can only be undone
-/// by its browser. So one accepted push vouches for one deletion at most
-/// ([`AcceptedOrigins::take`]): a fault that starts after a push service has
-/// accepted something costs at most one subscription there, not all of them.
+/// by its browser. So an accepted push vouches for one deletion at most,
+/// and never for that of the subscription it went to: one that was accepted
+/// and then refused has met a fault, not another key.
 ///
 /// In memory only: a restart (and so a new key) starts with nothing
 /// accepted.
-#[derive(Debug, Default)]
-pub(crate) struct AcceptedOrigins(Mutex<HashSet<String>>);
+#[derive(Default)]
+pub(crate) struct AcceptedOrigins(Mutex<HashMap<String, i64>>);
 
-/// Endpoints are chosen by users, so the set is bounded. A push service
+/// Endpoints are chosen by users, so the map is bounded. A push service
 /// that doesn't fit is never deleted from on a 401, which is the safe side.
 const MAX_ORIGINS: usize = 1024;
 
 impl AcceptedOrigins {
-    /// Records that `endpoint`'s push service accepted a push.
-    pub(crate) fn insert(&self, endpoint: &str) {
+    /// Records that `endpoint`'s push service accepted a push for
+    /// `subscription_id`.
+    pub(crate) fn insert(&self, endpoint: &str, subscription_id: i64) {
         let Some(origin) = origin(endpoint) else {
             return;
         };
         let mut origins = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if origins.len() < MAX_ORIGINS {
-            origins.insert(origin);
+        if origins.len() < MAX_ORIGINS || origins.contains_key(&origin) {
+            origins.insert(origin, subscription_id);
         }
     }
 
-    /// Whether `endpoint`'s push service has accepted a push since the last
-    /// time this returned `true` for it.
-    pub(crate) fn take(&self, endpoint: &str) -> bool {
-        origin(endpoint).is_some_and(|origin| {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&origin)
-        })
+    /// Whether a 401 for `subscription_id` may delete it: `endpoint`'s push
+    /// service has accepted a push for another subscription. Either way the
+    /// accepted push is used up; if it was this subscription's own, it no
+    /// longer shows that the push service accepts what we send.
+    pub(crate) fn take(&self, endpoint: &str, subscription_id: i64) -> bool {
+        origin(endpoint)
+            .and_then(|origin| {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&origin)
+            })
+            .is_some_and(|accepted| accepted != subscription_id)
     }
 }
 
@@ -156,31 +162,50 @@ fn refused_counter(service: &'static str, status: &'static str) -> metrics::Coun
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
+    /// The rendered line of one `notifier_push_refused_total` series.
+    pub(crate) fn refused_series(service: &str, status: &str, count: u32) -> String {
+        format!(
+            "{}{{service=\"{service}\",status=\"{status}\"}} {count}",
+            ds_runtime::metrics::metric_name("notifier_push_refused_total")
+        )
+    }
+
     #[test]
-    fn an_accepted_push_vouches_for_one_deletion_at_its_own_origin() {
+    fn an_accepted_push_vouches_for_one_other_subscription_at_its_origin() {
         let accepted = AcceptedOrigins::default();
-        assert!(!accepted.take("https://push.example/a"), "nothing yet");
+        assert!(!accepted.take("https://push.example/a", 1), "nothing yet");
 
-        accepted.insert("https://push.example/a");
-        accepted.insert("https://push.example/b");
-        assert!(!accepted.take("https://other.example/a"));
-        assert!(!accepted.take("https://push.example:8443/a"));
-        assert!(accepted.take("https://PUSH.example:443/c"));
-        assert!(!accepted.take("https://push.example/a"), "used up");
+        accepted.insert("https://push.example/a", 1);
+        assert!(!accepted.take("https://other.example/a", 2));
+        assert!(!accepted.take("https://push.example:8443/a", 2));
+        assert!(accepted.take("https://PUSH.example:443/c", 2));
+        assert!(!accepted.take("https://push.example/d", 3), "used up");
+    }
 
-        accepted.insert("https://push.example/a");
-        assert!(accepted.take("https://push.example/a"));
+    #[test]
+    fn an_accepted_push_never_vouches_for_its_own_subscription() {
+        let accepted = AcceptedOrigins::default();
+        accepted.insert("https://push.example/a", 1);
+        assert!(!accepted.take("https://push.example/a", 1));
+        assert!(
+            !accepted.take("https://push.example/b", 2),
+            "refused since it was accepted"
+        );
+
+        accepted.insert("https://push.example/a", 1);
+        accepted.insert("https://push.example/b", 2);
+        assert!(accepted.take("https://push.example/a", 1));
     }
 
     #[test]
     fn an_endpoint_without_an_origin_vouches_for_nothing() {
         let accepted = AcceptedOrigins::default();
         for endpoint in ["not a url", "data:text/plain,x"] {
-            accepted.insert(endpoint);
-            assert!(!accepted.take(endpoint));
+            accepted.insert(endpoint, 1);
+            assert!(!accepted.take(endpoint, 2));
         }
     }
 
@@ -188,10 +213,34 @@ mod tests {
     fn the_origins_are_bounded() {
         let accepted = AcceptedOrigins::default();
         for n in 0..=MAX_ORIGINS {
-            accepted.insert(&format!("https://push{n}.example/"));
+            accepted.insert(&format!("https://push{n}.example/"), 1);
         }
-        assert!(accepted.take("https://push0.example/"));
-        assert!(!accepted.take(&format!("https://push{MAX_ORIGINS}.example/")));
+        // A known one is still updated when the map is full.
+        accepted.insert("https://push0.example/", 2);
+        assert!(!accepted.take("https://push0.example/", 2));
+        assert!(accepted.take("https://push1.example/", 2));
+        assert!(!accepted.take(&format!("https://push{MAX_ORIGINS}.example/"), 2));
+    }
+
+    #[test]
+    fn a_refusal_is_counted_by_service_and_status() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            count_refused("https://web.push.apple.com/x", 403);
+            count_refused("https://fcm.googleapis.com/fcm/send/x", 401);
+            count_refused("https://fcm.googleapis.com/fcm/send/y", 401);
+            count_refused("https://push.example/x", 418);
+        });
+        let rendered = recorder.handle().render();
+        for (service, status, count) in [
+            ("apple", "403", 1),
+            ("google", "401", 2),
+            ("other", "4xx", 1),
+        ] {
+            let series = refused_series(service, status, count);
+            assert!(rendered.lines().any(|line| line == series), "{rendered}");
+        }
+        assert!(!rendered.contains("example"), "no endpoint in a label");
     }
 
     #[test]
