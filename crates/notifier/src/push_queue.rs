@@ -70,9 +70,9 @@
 //! 5. **No re-sending forever.** Besides the grace window above, an endpoint
 //!    that times out `push_prune_after_timeouts` times with no successful
 //!    delivery in between is deleted, like a 404/410 one already is
-//!    (SVC-02). A 401 deletes only if the same push service has accepted a
-//!    push from this process since it started and since the last such
-//!    deletion there (`push_service::AcceptedOrigins`); otherwise the
+//!    (SVC-02). A 401 deletes only if the same push service last accepted a
+//!    push for another subscription, from this process and since the last
+//!    401 there (`push_service::AcceptedOrigins`); otherwise the
 //!    subscription is kept, and each such refusal is counted in
 //!    `notifier_push_refused_unpruned_total` (refusals, not subscriptions:
 //!    one is refused again every time its notification is re-decided). A
@@ -1211,7 +1211,9 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
         // whatever order the subscriptions come in.
         for (subscription, outcome) in subscriptions.iter().zip(&outcomes) {
             if *outcome == SendOutcome::Sent {
-                shared.accepted.insert(&subscription.endpoint);
+                shared
+                    .accepted
+                    .insert(&subscription.endpoint, subscription.id);
             }
         }
         let mut any_sent = false;
@@ -1228,7 +1230,11 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                     lock(&shared.timeouts).remove(&subscription.id);
                     prune(backend, subscription, "expired").await;
                 }
-                SendOutcome::Unauthorized if shared.accepted.take(&subscription.endpoint) => {
+                SendOutcome::Unauthorized
+                    if shared
+                        .accepted
+                        .take(&subscription.endpoint, subscription.id) =>
+                {
                     lock(&shared.timeouts).remove(&subscription.id);
                     prune(backend, subscription, "unauthorized").await;
                 }
@@ -1239,8 +1245,8 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                     tracing::warn!(
                         user_id,
                         subscription_id = subscription.id,
-                        "push service answered 401 and has accepted no push since the last \
-                         deletion or start; keeping the subscription"
+                        "push service answered 401 and has accepted no push for another \
+                         subscription to vouch for deleting this one; keeping it"
                     );
                 }
                 SendOutcome::TimedOut => {
@@ -2479,6 +2485,24 @@ mod tests {
         )
         .await;
         assert_eq!(deleted, [2]);
+    }
+
+    /// The only subscription, accepted and then refused, as when our clock or
+    /// signing goes wrong: kept, however often it is refused.
+    #[tokio::test]
+    async fn an_only_subscription_accepted_and_then_refused_is_kept() {
+        let deleted = deleted_after(
+            &[(1, "https://push.example/a")],
+            &[
+                (1, SendOutcome::Sent),
+                (1, SendOutcome::Unauthorized),
+                (1, SendOutcome::Unauthorized),
+                (1, SendOutcome::Sent),
+                (1, SendOutcome::Unauthorized),
+            ],
+        )
+        .await;
+        assert_eq!(deleted, [] as [i64; 0]);
     }
 
     /// In one user's fan-out, the accepted device vouches for the refused
