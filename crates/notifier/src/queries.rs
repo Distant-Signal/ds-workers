@@ -3010,8 +3010,10 @@ where
         );
     }
 
+    // The times of a call picked on another train mean nothing on this one.
     let result = sqlx::query(
-        "UPDATE journey_legs SET train_subscription_id = $1, match_mode = 'auto' \
+        "UPDATE journey_legs SET train_subscription_id = $1, match_mode = 'auto', \
+             booked_departure = NULL, booked_arrival = NULL \
          WHERE id = $2 AND match_mode = 'unmatched'",
     )
     .bind(train_subscription_id)
@@ -8563,8 +8565,10 @@ mod sweep_tests {
 
         let journey_leg_id: i64 = sqlx::query_scalar(
             "INSERT INTO journey_legs \
-                (journey_id, leg_order, origin_crs, destination_crs, service_date, match_mode) \
-             VALUES ($1, 1, 'RDG', 'WOK', $2, 'unmatched') RETURNING id",
+                (journey_id, leg_order, origin_crs, destination_crs, service_date, match_mode, \
+                 booked_departure, booked_arrival) \
+             VALUES ($1, 1, 'RDG', 'WOK', $2, 'unmatched', \
+                     '2026-09-23T09:00:00Z', '2026-09-23T09:40:00Z') RETURNING id",
         )
         .bind(journey_id)
         .bind(today)
@@ -8603,19 +8607,26 @@ mod sweep_tests {
             "a second commit attempt on an already-committed leg must be a no-op"
         );
 
-        let (train_subscription_id, match_mode): (Option<i64>, String) = sqlx::query_as(
-            "SELECT train_subscription_id, match_mode FROM journey_legs WHERE id = $1",
-        )
-        .bind(journey_leg_id)
-        .fetch_one(&pool)
-        .await
-        .expect("read leg after both commit attempts");
+        let (train_subscription_id, match_mode, no_picked_call): (Option<i64>, String, bool) =
+            sqlx::query_as(
+                "SELECT train_subscription_id, match_mode, \
+                        booked_departure IS NULL AND booked_arrival IS NULL \
+                 FROM journey_legs WHERE id = $1",
+            )
+            .bind(journey_leg_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read leg after both commit attempts");
         assert_eq!(
             train_subscription_id,
             Some(sub1_id),
             "the FIRST train_subscription_id must survive a second commit attempt"
         );
         assert_eq!(match_mode, "auto");
+        assert!(
+            no_picked_call,
+            "the times of a call picked on another train must go"
+        );
 
         sqlx::query("DELETE FROM journey_legs WHERE id = $1")
             .bind(journey_leg_id)
