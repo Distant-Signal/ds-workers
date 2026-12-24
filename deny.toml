@@ -29,17 +29,18 @@ ignore = [
     { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 via sqlx-mysql (unused) and web-push's jwt-simple (VAPID is ES256); patched only in rsa 0.10" }, # expires 2027-05-17
     # crypto-bigint 0.5: constant-time operations may branch on secrets
     # (fixed in 0.7.6). Only via web-push 0.11 -> jwt-simple 0.12 ->
-    # p256 0.13, with no newer web-push. The full reasoning, and the
-    # 2027-02-05 review date, are in osv-scanner.toml (DS-337).
-    { id = "RUSTSEC-2026-0387", reason = "only via web-push's VAPID signing; no web-push release on crypto-bigint 0.7; see osv-scanner.toml" }, # expires 2027-02-05
-    # chrono: informational "unmaintained" advisory
-    # (RUSTSEC-2026-0543), not a vulnerability. All
-    # versions are affected and no patched release exists. chrono is a
-    # direct dependency across the Distant-Signal Rust repositories, plus
-    # the sqlx, schemars and ts-rs integrations; the advisory suggests
-    # jiff or time, but a move is a cross-repo effort. Revisit before the
-    # expiry: migrate if a plan exists, else re-read the advisory and renew.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (informational, no patched version); a move to jiff or time is a cross-repo effort" }, # expires 2027-02-17
+    # p256 0.13, with no newer web-push. Renewed 2026-12-24 (DS-992):
+    # replacing web-push has started and removes it. The full reasoning, and
+    # the 2027-03-24 review date, are in osv-scanner.toml (DS-337).
+    { id = "RUSTSEC-2026-0387", reason = "only via web-push's VAPID signing; held back by web-push, whose replacement has started; see osv-scanner.toml" }, # expires 2027-03-24
+    # chrono: informational "unmaintained" advisory (RUSTSEC-2026-0543), not a
+    # vulnerability. All versions are affected and no patched release exists.
+    # The Distant-Signal Rust repositories use it for dates throughout,
+    # with the sqlx, schemars and ts-rs integrations.
+    # Renewed 2026-12-24 (DS-992): the move to jiff was approved and has
+    # started, but crosses every repository. Re-read at the date: remove once
+    # the move is done, else renew.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (informational, no patched version); the cross-repo move to jiff has started" }, # expires 2027-03-24
     # humantime: informational "unmaintained" advisory (RUSTSEC-2026-0542).
     # Transitive only, via object_store (the aggregator's S3 archive), which
     # requires it unconditionally. Upstream fix: apache/arrow-rs-object-store
