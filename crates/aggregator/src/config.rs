@@ -390,6 +390,13 @@ pub(crate) struct Config {
     #[arg(long, env, value_enum, default_value_t = crate::sample_filter::SampleFilterMode::Legacy)]
     pub sample_filter_mode: crate::sample_filter::SampleFilterMode,
 
+    /// Where the board-inferred status comes from (`crate::darwin_shadow`,
+    /// docs/darwin-shadow.md): `ldbws` (the default) or `shadow` (LDBWS
+    /// still decides; a Darwin-derived sample is built and compared with it
+    /// in the `aggregator_darwin_*` metrics). Any other value fails startup.
+    #[arg(long, env, value_enum, default_value_t = crate::darwin_shadow::SampleSource::Ldbws)]
+    pub sample_source: crate::darwin_shadow::SampleSource,
+
     /// The fewest affected trains (cancelled, or delayed or skipping a
     /// stop) a live-board-inferred line status needs before it is reported
     /// as anything but Good Service. With fewer, the status stays Good
@@ -558,6 +565,20 @@ mod tests {
             .expect("a count parses");
         assert_eq!(config.min_affected_trains, 1);
         assert!(Config::try_parse_from(minimal_args(&["--min-affected-trains", "two"])).is_err());
+    }
+
+    #[test]
+    fn the_sample_source_is_ldbws_unless_set_to_shadow() {
+        use crate::darwin_shadow::SampleSource;
+        let parse = |extra: &[&str]| Config::try_parse_from(minimal_args(extra));
+        assert_eq!(
+            parse(&[]).expect("parses").sample_source,
+            SampleSource::Ldbws
+        );
+        let shadow = parse(&["--sample-source", "shadow"]).expect("parses");
+        assert_eq!(shadow.sample_source, SampleSource::Shadow);
+        // Phase 1 has no cutover.
+        assert!(parse(&["--sample-source", "darwin"]).is_err());
     }
 
     #[test]

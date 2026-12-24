@@ -285,11 +285,39 @@ pub(crate) fn rule_outcome(
     rule: SampleRule<'_>,
     min_affected: usize,
 ) -> RuleOutcome {
-    let (status, _) = infer_from_samples_gated(line, samples, defaults, rule, min_affected);
-    RuleOutcome {
-        relevant: relevant_departures(line, samples, rule).len(),
-        usable: matches!(status.sample_availability, SampleAvailability::Available(_)),
-        severity: status.severity,
+    rule_detail(line, samples, defaults, rule, min_affected).outcome
+}
+
+/// [`rule_outcome`] with what the Darwin shadow comparison also records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuleDetail {
+    pub outcome: RuleOutcome,
+    /// What `MIN_AFFECTED_TRAINS` held back.
+    pub held_back: Option<Severity>,
+    /// The trains behind a non-Good rate ([`affected_trains`]).
+    pub affected: usize,
+}
+
+/// What `rule` infers for `line` from `samples`, in full.
+pub(crate) fn rule_detail(
+    line: &LineDefinition,
+    samples: &HashMap<String, StationSample>,
+    defaults: &Defaults,
+    rule: SampleRule<'_>,
+    min_affected: usize,
+) -> RuleDetail {
+    let (status, held_back) = infer_from_samples_gated(line, samples, defaults, rule, min_affected);
+    let relevant = relevant_departures(line, samples, rule);
+    let thresholds = thresholds_for(defaults, &line.severity_overrides);
+    let counts = stats_from_departures(&relevant, line, &thresholds);
+    RuleDetail {
+        outcome: RuleOutcome {
+            relevant: relevant.len(),
+            usable: matches!(status.sample_availability, SampleAvailability::Available(_)),
+            severity: status.severity,
+        },
+        held_back,
+        affected: affected_trains(counts.cancelled, counts.delayed, counts.skipped),
     }
 }
 
@@ -1985,7 +2013,7 @@ impl SuppressedReports {
         Severity::MinorDelays,
     ];
 
-    fn label(severity: Severity) -> &'static str {
+    pub(crate) fn label(severity: Severity) -> &'static str {
         match severity {
             Severity::PartSuspended => "part_suspended",
             Severity::ReducedService => "reduced_service",

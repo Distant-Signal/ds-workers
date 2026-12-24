@@ -525,12 +525,13 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "anyhow",
  "chrono",
  "ds-runtime",
+ "ds-time",
  "glob",
  "jiff",
  "metrics",
@@ -801,8 +802,8 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "ds-lines"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -811,14 +812,14 @@ dependencies = [
 
 [[package]]
 name = "ds-runtime"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
- "chrono",
  "clap",
+ "jiff",
  "libc",
  "metrics",
  "metrics-exporter-prometheus",
@@ -836,8 +837,8 @@ dependencies = [
 
 [[package]]
 name = "ds-store"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -853,6 +854,16 @@ dependencies = [
  "tokio",
  "tracing",
  "trust-schema",
+]
+
+[[package]]
+name = "ds-time"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
+dependencies = [
+ "jiff",
+ "serde",
+ "sqlx",
 ]
 
 [[package]]
@@ -1298,8 +1309,8 @@ dependencies = [
 
 [[package]]
 name = "health-http"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "axum",
  "ds-runtime",
@@ -1660,9 +1671,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"
-version = "0.2.46"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -1675,30 +1686,30 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "0.1.8"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "0.2.46"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "jiff-tzdb"
-version = "0.1.10"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jni"
@@ -2885,8 +2896,8 @@ dependencies = [
 
 [[package]]
 name = "schedule-query"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "chrono",
  "compact_str",
@@ -3758,8 +3769,8 @@ dependencies = [
 
 [[package]]
 name = "trust-schema"
-version = "0.22.7"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.7#c0b731354f75c0846117729ff5c6fc8008c66d20"
+version = "0.22.8"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.8#6d117db9294924ee5abc18bc2aad9e722fabdee9"
 dependencies = [
  "anyhow",
  "chrono",
