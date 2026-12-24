@@ -50,20 +50,20 @@ use std::time::{Duration, Instant};
 /// default 1000s / `sweep_interval_secs` default 3600s), so a backed-off
 /// incident's next attempt is genuinely deferred rather than immediately
 /// re-tried by whichever loop happens to poll next.
-const BASE_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const BASE_BACKOFF: Duration = Duration::from_mins(30);
 
 /// Ceiling on the exponential growth below -- an incident that has been
 /// failing deterministically for days still gets re-attempted once a day
 /// (in case a prompt/model change fixed it), rather than being backed off
 /// into effective silence.
-pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_hours(24);
 
 /// How long past its `retry_not_before` an entry is kept for an incident
 /// that hasn't been attempted again. A live incident is retried within a
 /// sweep interval (1 h by default) of becoming eligible, which refreshes
 /// its entry; one that ended never is, and [`RetryBackoff::prune_at`]
 /// drops it after this. Pruning a live one early only resets its count.
-pub(crate) const PRUNE_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
+pub(crate) const PRUNE_GRACE: Duration = Duration::from_hours(6);
 
 /// How many further consecutive failures it takes to grow from
 /// `BASE_BACKOFF` to `MAX_BACKOFF` at a doubling-per-failure rate (2^9 * 30m

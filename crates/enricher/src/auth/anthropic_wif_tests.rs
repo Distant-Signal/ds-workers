@@ -245,7 +245,7 @@ async fn a_backed_off_retry_still_presents_a_fresh_authentik_token() {
     };
     assert_eq!(source.bearer().await.unwrap().expose(), "sk-ant-oat01-a");
     // Half-life: the refresh fails, the cached token is served.
-    clock.advance(Duration::from_secs(1800));
+    clock.advance(Duration::from_mins(30));
     assert_eq!(source.bearer().await.unwrap().expose(), "sk-ant-oat01-a");
     assert_eq!(authentik_calls().await, 2);
     // Inside the 15 s backoff: nothing is fetched.

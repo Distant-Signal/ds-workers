@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   # clippy in both feature sets (-D warnings), the MSRV check (rust-version
-  # = "1.88", with exactly that toolchain), cargo-deny (deny.toml: the only
+  # = "1.95", with exactly that toolchain), cargo-deny (deny.toml: the only
   # git source allowed is Distant-Signal/ds-core), rustfmt, and cargo build
   # and test (the tests that need no database).
   rust:
@@ -31,7 +31,7 @@ jobs:
     with:
       # renovate: datasource=rust-version depName=rust
       toolchain: 1.99.0
-      msrv: 1.88.0
+      msrv: 1.95.0
       apt-packages: libssl-dev pkg-config
 
   actionlint:

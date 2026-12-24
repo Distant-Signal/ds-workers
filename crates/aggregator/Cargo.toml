@@ -21,7 +21,7 @@ ds-store = { workspace = true }
 futures-util = "0.3"
 md-5 = "0.10"
 metrics = "0.24"
-object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 # The same `scope_description` validation the enricher applies on write.
 scope-text = { path = "../scope-text" }
 serde = { version = "1.0.228", features = ["derive"] }
