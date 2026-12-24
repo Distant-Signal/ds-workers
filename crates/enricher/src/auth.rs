@@ -80,7 +80,7 @@ const FALLBACK_LIFETIME: Duration = Duration::from_secs(300);
 
 /// Ceiling on any stated lifetime (`OpenAI` caps its tokens at one hour), so
 /// an absurd `expires_in` can neither overflow `Instant` nor pin a token.
-const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_LIFETIME: Duration = Duration::from_hours(24);
 
 /// A token this close to expiry is not handed out even as a fallback.
 const MIN_REMAINING: Duration = Duration::from_secs(5);
@@ -1487,7 +1487,7 @@ pub(crate) mod tests {
             .await;
         let (source, clock) = new_source(kubernetes_config(&server, file.path()));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
-        clock.advance(Duration::from_secs(3300));
+        clock.advance(Duration::from_mins(55));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
         clock.advance(Duration::from_secs(400));
         assert!(matches!(
@@ -1588,7 +1588,7 @@ pub(crate) mod tests {
         );
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
         down.store(true, Ordering::SeqCst);
-        clock.advance(Duration::from_secs(1800));
+        clock.advance(Duration::from_mins(30));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
         assert_eq!(requests_to(&server, "/oauth/token").await, 2);
         // Inside the first 15 s backoff: no request, however many calls.
@@ -1628,7 +1628,7 @@ pub(crate) mod tests {
         let (source, clock) = new_source(kubernetes_config(&server, file.path()));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
         down.store(true, Ordering::SeqCst);
-        clock.advance(Duration::from_secs(1800));
+        clock.advance(Duration::from_mins(30));
         // Three failures: 15 s, 30 s, then a 60 s wait.
         for wait in [0, 15, 30] {
             clock.advance(Duration::from_secs(wait));
@@ -1641,7 +1641,7 @@ pub(crate) mod tests {
         assert_eq!(requests_to(&server, "/oauth/token").await, 5);
         // oai-2's refresh window, and a new outage: 15 s again.
         down.store(true, Ordering::SeqCst);
-        clock.advance(Duration::from_secs(1800));
+        clock.advance(Duration::from_mins(30));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-2");
         assert_eq!(requests_to(&server, "/oauth/token").await, 6);
         clock.advance(Duration::from_secs(16));
@@ -1679,7 +1679,7 @@ pub(crate) mod tests {
             .await;
         let (source, clock) = new_source(authentik_config(&server, file.path()));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
-        clock.advance(Duration::from_secs(1800));
+        clock.advance(Duration::from_mins(30));
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
         let rendered = handle.render();
         for (stage, count) in [("authentik", 1), ("openai", 0)] {
@@ -1726,7 +1726,7 @@ pub(crate) mod tests {
         let (source, clock) = new_source(kubernetes_config(&server, file.path()));
         let source = Arc::new(source);
         assert_eq!(source.bearer().await.unwrap().expose(), "oai-1");
-        clock.advance(Duration::from_secs(1800));
+        clock.advance(Duration::from_mins(30));
         let refreshing = {
             let source = Arc::clone(&source);
             tokio::spawn(async move { source.bearer().await.unwrap() })
@@ -1941,7 +1941,7 @@ pub(crate) mod tests {
         assert_eq!(refresh - t0, Duration::from_secs(300));
         // Half an hour beats the 60 s skew: refresh at half-life.
         let (refresh, _) = at(Some(3600), None, 0);
-        assert_eq!(refresh - t0, Duration::from_secs(1800));
+        assert_eq!(refresh - t0, Duration::from_mins(30));
         // A skew above half the lifetime wins.
         let (refresh, _) = at(Some(100), None, 0);
         assert_eq!(refresh - t0, Duration::from_secs(40));
@@ -1976,7 +1976,7 @@ pub(crate) mod tests {
         assert_eq!(refresh - t0, Duration::from_secs(20));
         // A skew as long as the lifetime (LLM_TOKEN_REFRESH_SKEW_SECS=3600).
         let (refresh, _) = deadlines(t0, 0, Some(3600), None, Duration::from_secs(3600)).unwrap();
-        assert_eq!(refresh - t0, Duration::from_secs(900));
+        assert_eq!(refresh - t0, Duration::from_mins(15));
         // Too short to use: zero, under MIN_REMAINING, expires_at past.
         assert!(deadlines(t0, 0, Some(0), None, skew).is_none());
         assert!(deadlines(t0, 0, Some(4), None, skew).is_none());

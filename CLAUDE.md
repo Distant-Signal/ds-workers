@@ -26,14 +26,14 @@ off here: they go to Distant-Signal/distant-signal, labelled `area:workers`.
 ## Commands
 
 Copied from `.github/workflows/ci.yml` (most jobs are Distant-Signal/ci's
-reusable workflows). Rust toolchain: MSRV 1.88 (edition 2024).
+reusable workflows). Rust toolchain: MSRV 1.95 (edition 2024).
 
 ```sh
 cargo build --workspace
 cargo fmt --all --check
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 cargo clippy --workspace --locked --all-targets --no-default-features -- -D warnings
-cargo +1.88.0 check --workspace --locked --all-features --all-targets   # MSRV
+cargo +1.95.0 check --workspace --locked --all-features --all-targets   # MSRV
 cargo deny --locked check bans licenses sources
 cargo test --workspace                       # unit tests; #[ignore] DB/Redis tests skipped
 cargo test -p notifier some_test_name        # one crate, tests matching a filter

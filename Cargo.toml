@@ -26,10 +26,10 @@ ds-lines = { git = "https://github.com/Distant-Signal/ds-core", tag = "v0.22.0" 
 
 [workspace.package]
 edition = "2024"
-# MSRV: CI's msrv job checks it with `cargo +1.88.0 check`. The other CI
+# MSRV: CI's msrv job checks it with `cargo +1.95.0 check`. The other CI
 # jobs and every Dockerfile build with a newer stable (1.99.0), which
 # Renovate moves forward; the MSRV moves only on purpose.
-rust-version = "1.88"
+rust-version = "1.95"
 # Nothing here is published; this also lets deny.toml skip the workspace's
 # own crates.
 publish = false

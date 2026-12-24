@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 # Multi-stage build for the `notifier` service. Mirrors
 # docker/aggregator.Dockerfile's shape exactly (no HTTP surface, same
-# rust:1.88-bookworm builder pin, same generated builder stages). Its build
+# builder pin, same generated builder stages). Its build
 # needs libssl-dev/pkg-config (in the shared chef stage's package list,
 # scripts/gen-rust-dockerfiles.py), for the web-push crate's OpenSSL
 # dependency (confirmed by this
