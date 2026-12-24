@@ -12,6 +12,7 @@ mod leave_reminder;
 mod line_recheck;
 mod push_ids;
 mod push_queue;
+mod push_service;
 mod queries;
 mod send;
 #[cfg(test)]

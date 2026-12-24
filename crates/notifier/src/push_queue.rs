@@ -69,9 +69,15 @@
 //!    newer one replaces the older.
 //! 5. **No re-sending forever.** Besides the grace window above, an endpoint
 //!    that times out `push_prune_after_timeouts` times with no successful
-//!    delivery in between is deleted, like a 404/410/401 one already is
-//!    (SVC-02). A user left with no subscriptions is then "handled" and
-//!    their state row is written, which stops the full-poll cycles
+//!    delivery in between is deleted, like a 404/410 one already is
+//!    (SVC-02). A 401 deletes only if the same push service has accepted a
+//!    push from this process since it started and since the last such
+//!    deletion there (`push_service::AcceptedOrigins`); otherwise the
+//!    subscription is kept, and each such refusal is counted in
+//!    `notifier_push_refused_unpruned_total` (refusals, not subscriptions:
+//!    one is refused again every time its notification is re-decided). A
+//!    user left with no subscriptions is then "handled" and their state row
+//!    is written, which stops the full-poll cycles
 //!    re-deciding. The timeout counts live in memory (no migration) and
 //!    reset on restart, so a tarpit gets at most that many more strikes per
 //!    restart.
@@ -80,7 +86,7 @@
 //!    send the notification again (the other half of DB2-25).
 //!
 //! **The guarantee is at-most-once, by decision** (open-findings triage
-//! DQ9, 2026-09-27): no outbox and no pending-send marker. At about 21
+//! DQ9, 2026-09-27): no outbox and no pending-send marker. With only a few
 //! subscriptions a lost push is cheaper than the machinery to prevent it;
 //! revisit (a `last_attempted_at` marker re-decided until it expires) if
 //! push volume grows. What is lost is counted instead.
@@ -121,6 +127,7 @@ use futures_util::FutureExt;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::push_service::{self, AcceptedOrigins};
 use crate::queries::{self, PushSubscriptionRow};
 use crate::send::{NotificationPayload, PushClass, Pusher, SendOutcome, Ttl, Urgency};
 use crate::webhook::{WebhookDestination, WebhookEvent, WebhookOutcome};
@@ -659,6 +666,8 @@ struct Shared<B> {
     idle: Notify,
     /// Consecutive timeouts per subscription id since its last success.
     timeouts: Mutex<HashMap<i64, u32>>,
+    /// The push services a 401 may delete a subscription at.
+    accepted: AcceptedOrigins,
 }
 
 pub(crate) struct PushQueue<B: PushBackend> {
@@ -696,12 +705,16 @@ impl<B: PushBackend> PushQueue<B> {
             work: Notify::new(),
             idle: Notify::new(),
             timeouts: Mutex::new(HashMap::new()),
+            accepted: AcceptedOrigins::default(),
         });
         publish_gauges(&lock(&shared.state));
         for reason in DROPPED_REASONS {
             metrics::counter!(metric("notifier_push_dropped_total"), "reason" => *reason)
                 .increment(0);
         }
+        metrics::counter!(metric("notifier_push_send_total"), "outcome" => SendOutcome::Sent.label())
+            .increment(0);
+        push_service::register_metrics();
         let workers = (0..config.workers.max(1))
             .map(|_| tokio::spawn(worker(Arc::clone(&shared))))
             .collect();
@@ -1194,6 +1207,13 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                 .unwrap_or(SendOutcome::TimedOut)
             }))
             .await;
+        // First, so that a 401 is judged with this fan-out's successes
+        // whatever order the subscriptions come in.
+        for (subscription, outcome) in subscriptions.iter().zip(&outcomes) {
+            if *outcome == SendOutcome::Sent {
+                shared.accepted.insert(&subscription.endpoint);
+            }
+        }
         let mut any_sent = false;
         for (subscription, outcome) in subscriptions.iter().zip(outcomes) {
             let label = outcome.label();
@@ -1207,6 +1227,21 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                 SendOutcome::Expired => {
                     lock(&shared.timeouts).remove(&subscription.id);
                     prune(backend, subscription, "expired").await;
+                }
+                SendOutcome::Unauthorized if shared.accepted.take(&subscription.endpoint) => {
+                    lock(&shared.timeouts).remove(&subscription.id);
+                    prune(backend, subscription, "unauthorized").await;
+                }
+                // Not delivered and not deleted, like a transient failure:
+                // re-decided on its next read.
+                SendOutcome::Unauthorized => {
+                    push_service::count_refused_unpruned(&subscription.endpoint);
+                    tracing::warn!(
+                        user_id,
+                        subscription_id = subscription.id,
+                        "push service answered 401 and has accepted no push since the last \
+                         deletion or start; keeping the subscription"
+                    );
                 }
                 SendOutcome::TimedOut => {
                     let strikes = {
@@ -1334,8 +1369,7 @@ async fn prune<B: PushBackend>(
                 reason,
                 "pruned push subscription"
             );
-            metrics::counter!(metric("notifier_push_subscription_pruned_total"), "reason" => reason)
-                .increment(1);
+            push_service::count_pruned(&subscription.endpoint, reason);
         }
         Err(err) => {
             tracing::error!(error = ?err, subscription_id = subscription.id, "failed to prune push subscription");
@@ -2381,6 +2415,106 @@ mod tests {
         queue.enqueue(line_job("u", "L", 2));
         queue.wait_idle().await;
         assert_eq!(lock(&queue.shared.backend.deleted).clone(), [9]);
+        assert_eq!(recorded(&queue), []);
+        queue.shutdown(Duration::from_secs(1)).await;
+    }
+
+    /// Runs `outcomes` for subscription `id`s in turn, one job each, and
+    /// returns the ids deleted.
+    async fn deleted_after(
+        subscriptions: &[(i64, &str)],
+        outcomes: &[(i64, SendOutcome)],
+    ) -> Vec<i64> {
+        let mut backend = FakeBackend::new(Duration::from_secs(1));
+        for (id, endpoint) in subscriptions {
+            backend = backend.with_subscription(&format!("u{id}"), *id, endpoint);
+        }
+        for (id, outcome) in outcomes {
+            lock(&backend.scripted)
+                .entry(*id)
+                .or_default()
+                .push_back(outcome.clone());
+        }
+        let queue = PushQueue::start(backend, config());
+        for (step, (id, _)) in outcomes.iter().enumerate() {
+            queue.enqueue(line_job(&format!("u{id}"), &format!("L{step}"), 2));
+            queue.wait_idle().await;
+        }
+        let deleted = lock(&queue.shared.backend.deleted).clone();
+        queue.shutdown(Duration::from_secs(1)).await;
+        deleted
+    }
+
+    /// Every push refused with a 401, as when our signing is at fault:
+    /// nothing is deleted, however often.
+    #[tokio::test]
+    async fn a_401_from_a_push_service_that_accepted_nothing_deletes_nothing() {
+        let deleted = deleted_after(
+            &[(1, "https://push.example/a"), (2, "https://push.example/b")],
+            &[1, 2, 1, 2].map(|id| (id, SendOutcome::Unauthorized)),
+        )
+        .await;
+        assert_eq!(deleted, [] as [i64; 0]);
+    }
+
+    /// One subscription refused where another is accepted is deleted; the
+    /// same push service then refusing everything costs no more.
+    #[tokio::test]
+    async fn an_accepted_push_allows_one_deletion_on_a_401_at_that_service() {
+        let subscriptions = [
+            (1, "https://push.example/a"),
+            (2, "https://push.example/b"),
+            (3, "https://push.example/c"),
+            (4, "https://other.example/d"),
+        ];
+        let deleted = deleted_after(
+            &subscriptions,
+            &[
+                (1, SendOutcome::Sent),
+                (4, SendOutcome::Unauthorized),
+                (2, SendOutcome::Unauthorized),
+                (3, SendOutcome::Unauthorized),
+                (1, SendOutcome::Unauthorized),
+            ],
+        )
+        .await;
+        assert_eq!(deleted, [2]);
+    }
+
+    /// In one user's fan-out, the accepted device vouches for the refused
+    /// one whichever comes first; a 404 or 410 needs no vouching.
+    #[tokio::test]
+    async fn a_401_is_judged_with_the_whole_fan_out() {
+        let backend = FakeBackend::new(Duration::from_secs(1))
+            .with_subscription("u", 1, "https://push.example/a")
+            .with_subscription("u", 2, "https://push.example/b")
+            .with_subscription("u", 3, "https://other.example/c");
+        lock(&backend.scripted).extend([
+            (1, VecDeque::from([SendOutcome::Unauthorized])),
+            (2, VecDeque::from([SendOutcome::Sent])),
+            (3, VecDeque::from([SendOutcome::Expired])),
+        ]);
+        let queue = PushQueue::start(backend, config());
+        queue.enqueue(line_job("u", "L", 2));
+        queue.wait_idle().await;
+        assert_eq!(lock(&queue.shared.backend.deleted).clone(), [1, 3]);
+        assert_eq!(recorded(&queue).len(), 1);
+        queue.shutdown(Duration::from_secs(1)).await;
+    }
+
+    /// Through the real sender: a 401 is kept and left to be re-decided.
+    #[tokio::test]
+    async fn a_withheld_401_is_not_recorded_as_delivered() {
+        let refusing = healthy(401).await;
+        let backend = FakeBackend::new(Duration::from_secs(5)).with_subscription(
+            "u",
+            9,
+            &format!("{}/p", refusing.uri()),
+        );
+        let queue = PushQueue::start(backend, config());
+        queue.enqueue(line_job("u", "L", 2));
+        queue.wait_idle().await;
+        assert!(lock(&queue.shared.backend.deleted).is_empty());
         assert_eq!(recorded(&queue), []);
         queue.shutdown(Duration::from_secs(1)).await;
     }

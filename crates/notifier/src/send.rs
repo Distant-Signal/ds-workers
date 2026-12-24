@@ -163,11 +163,16 @@ pub(crate) struct NotificationPayload {
     pub renotify: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SendOutcome {
     Sent,
     /// 404/410 from the push service -- caller must delete the subscription.
     Expired,
+    /// 401 from the push service: this subscription may be bound to another
+    /// VAPID key, or every send may be failing the same way. `push_queue`
+    /// decides which (`push_service::AcceptedOrigins`), and deletes the
+    /// subscription or treats it as a transient failure.
+    Unauthorized,
     /// The endpoint stayed silent for a whole attempt (`PUSH_SEND_TIMEOUT`)
     /// or, in `push_queue`, for the whole per-subscription budget. Kept
     /// apart from [`SendOutcome::TransientFailure`] because it is the
@@ -201,6 +206,7 @@ impl SendOutcome {
         match self {
             SendOutcome::Sent => "sent",
             SendOutcome::Expired => "expired",
+            SendOutcome::Unauthorized => "unauthorized",
             SendOutcome::TimedOut => "timeout",
             SendOutcome::Unknown => "unknown",
             SendOutcome::TransientFailure => "failed",
@@ -516,6 +522,9 @@ async fn send_with_retries(
                     return (SendOutcome::TimedOut, attempt);
                 }
             };
+        if let PushSendError::Rejected { status, .. } = &err {
+            crate::push_service::count_refused(&subscription.endpoint, status.as_u16());
+        }
         match after_failure(&err) {
             AfterFailure::Stop(outcome) => {
                 tracing::warn!(error = ?err.error(), attempt, ?outcome, "web push send failed");
@@ -553,8 +562,9 @@ fn after_failure(err: &PushSendError) -> AfterFailure {
         PushSendError::Unanswered(_) => AfterFailure::Stop(SendOutcome::Unknown),
         PushSendError::Local(_) => AfterFailure::Stop(SendOutcome::TransientFailure),
         PushSendError::Rejected { status, error } => {
-            if classify_web_push_error(error) == SendOutcome::Expired {
-                AfterFailure::Stop(SendOutcome::Expired)
+            let outcome = classify_web_push_error(error);
+            if outcome != SendOutcome::TransientFailure {
+                AfterFailure::Stop(outcome)
             } else if status.is_server_error() {
                 AfterFailure::Retry("server_error")
             } else if *status == http::StatusCode::TOO_MANY_REQUESTS {
@@ -678,25 +688,21 @@ async fn send_message(
 /// deliberately has no dead-letter queue or failure counter (a genuinely
 /// transient 5xx/timeout is expected to eventually succeed on its own).
 ///
-/// `Unauthorized` is added here as a SECOND permanent-failure signal for a
-/// narrower but equally unrecoverable reason: FCM/Mozilla autopush key a
-/// subscription's endpoint to the exact VAPID `applicationServerKey` the
-/// browser used when it subscribed. Rotating this crate's own
-/// `config::Config::vapid_private_key`/`vapid_public_key` does not
-/// retroactively update that binding -- every subscription created under
-/// the OLD key pair permanently 401s against every send signed with the
-/// new one, and nothing server-side ever changes that outcome (only the
-/// browser re-subscribing from scratch does, which first requires this
-/// crate to have pruned the dead row so a later real re-subscribe can
-/// replace it). Treating a post-rotation 401 as merely transient retries
-/// that subscription forever with zero chance of ever succeeding again --
-/// exactly "a subscription that consistently fails to deliver... retried
-/// forever with no pruning."
+/// `Unauthorized` is told apart because it can be either. RFC 8292 §4.2
+/// binds a subscription to the VAPID key it was made with, so after a key
+/// rotation the old subscriptions are refused for good, and only the browser
+/// subscribing again mends that. But Mozilla documents its 401 as an invalid
+/// or missing `Authorization` header, and FCM as an invalid or missing web
+/// push key (it documents a key that doesn't match the subscription as a
+/// 403): faults of ours, which every subscription would meet at once. So
+/// `push_queue` deletes on a 401 only when the same push service has
+/// accepted a push of ours since (`push_service::AcceptedOrigins`). A 403
+/// never deletes.
 fn classify_web_push_error(err: &web_push::WebPushError) -> SendOutcome {
     match err {
         web_push::WebPushError::EndpointNotValid(_)
-        | web_push::WebPushError::EndpointNotFound(_)
-        | web_push::WebPushError::Unauthorized(_) => SendOutcome::Expired,
+        | web_push::WebPushError::EndpointNotFound(_) => SendOutcome::Expired,
+        web_push::WebPushError::Unauthorized(_) => SendOutcome::Unauthorized,
         _ => SendOutcome::TransientFailure,
     }
 }
@@ -746,13 +752,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_unauthorized_response_is_also_treated_as_permanently_expired() {
-        // The VAPID-key-rotation scenario: this subscription's endpoint is
-        // pinned to a key pair this crate no longer signs with, and will
-        // 401 on every future attempt forever -- not merely this one.
+    fn an_unauthorized_response_is_told_apart_from_an_expired_one() {
+        // One subscription bound to a key pair this crate no longer signs
+        // with, or every send refused: `push_queue` tells which.
         assert_eq!(
             classify_web_push_error(&web_push_error_for(http::StatusCode::UNAUTHORIZED)),
-            SendOutcome::Expired
+            SendOutcome::Unauthorized
         );
     }
 
@@ -916,6 +921,9 @@ MyG+KKTT16anfp8nwB3M0QVuDOSRKYCrdw==
             (429, SendOutcome::TransientFailure, MAX_ATTEMPTS),
             (400, SendOutcome::TransientFailure, 1),
             (413, SendOutcome::TransientFailure, 1),
+            (401, SendOutcome::Unauthorized, 1),
+            (403, SendOutcome::TransientFailure, 1),
+            (404, SendOutcome::Expired, 1),
             (410, SendOutcome::Expired, 1),
             (201, SendOutcome::Sent, 1),
         ] {
