@@ -3,34 +3,25 @@
 //! Error handling section for the 404/410-vs-transient-failure split this
 //! implements.
 //!
-//! The exact `web-push 0.11.0` call shape below was re-verified against
-//! `https://docs.rs/web-push/0.11.0/web_push/` and the crate's own source
-//! this session (the plan's own sketch predated that verification and was
-//! wrong on two points, both fixed here):
-//!   1. `WebPushError::EndpointNotValid`/`EndpointNotFound` each carry an
-//!      `ErrorInfo` payload, not unit variants -- matched with `(_)`.
-//!   2. `WebPushMessage` derives only `Debug`, not `Clone` (confirmed via
-//!      `src/message.rs`'s struct definition), so a bounded retry cannot
-//!      reuse one built message the way the plan's sketch assumed --
-//!      `VapidSignature` DOES derive `Clone` (confirmed via its docs page's
-//!      Trait Implementations list), so this rebuilds a fresh
-//!      `WebPushMessageBuilder`/`WebPushMessage` from the same payload
-//!      bytes and a cloned signature on each attempt instead.
+//! `web_push` builds the encrypted body and the VAPID header; this module
+//! owns the request around them, its retries, and what each answer means.
 
 use std::time::Duration;
 
 use base64::Engine as _;
+use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-pub(crate) use web_push::Urgency;
-use web_push::{ContentEncoding, SubscriptionInfo, WebPushMessage, WebPushMessageBuilder};
 
 use crate::queries::PushSubscriptionRow;
 use crate::vapid_key::VapidKey;
+pub(crate) use crate::web_push::Urgency;
+use crate::web_push::{encrypt, vapid_authorization};
 
 /// Bound on a single web-push send attempt -- 2026-09 security/bug review
-/// Medium finding M2: `web_push::HyperWebPushClient` configures no
-/// connect/request timeout of its own, and every send below then ran
+/// Medium finding M2: the HTTP client configures no connect/request
+/// timeout of its own, and every send below then ran
 /// sequentially inside the notifier's one main `select!` loop (sends now
 /// run on `push_queue`'s workers instead, SVC-02), so a single hanging push
 /// endpoint stalled the WHOLE
@@ -53,8 +44,8 @@ use crate::vapid_key::VapidKey;
 const PUSH_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `PUSH_TTL_SECS`'s default: how long a push service keeps a push it could
-/// not deliver yet (the `TTL` header, RFC 8030 §5.2). Without it web-push
-/// 0.11 sends its own default of 28 days, so a phone that was offline for a
+/// not deliver yet (the `TTL` header, RFC 8030 §5.2). It was once left to
+/// the library's default of 28 days, so a phone that was offline for a
 /// week showed a week-old delay or cancellation when it came back. One hour
 /// covers a tunnel, a flat battery on a short trip or a phone left in a bag,
 /// and every train, line and journey push is about the next hour or two, so
@@ -452,23 +443,25 @@ async fn send_with_retries(
     options: DeliveryOptions,
     per_attempt_timeout: Duration,
 ) -> (SendOutcome, u32) {
-    let subscription_info = SubscriptionInfo::new(
-        subscription.endpoint.clone(),
-        subscription.p256dh.clone(),
-        subscription.auth.clone(),
-    );
-
-    // The key was parsed (and checked against VAPID_PUBLIC_KEY) once at
-    // startup; this only binds it to the subscription's audience.
-    let mut signature_builder = vapid_key.signature_builder(&subscription_info);
-    signature_builder.add_claim("sub", vapid_subject);
-    let signature = match signature_builder.build() {
-        Ok(sig) => sig,
+    let endpoint = match url::Url::parse(&subscription.endpoint) {
+        Ok(endpoint) => endpoint,
         Err(err) => {
-            tracing::error!(error = ?err, "failed to build VAPID signature");
+            tracing::error!(error = %err, "the push endpoint is not a URL");
             return (SendOutcome::TransientFailure, 0);
         }
     };
+
+    // The key was parsed (and checked against VAPID_PUBLIC_KEY) once at
+    // startup; this only signs for the subscription's audience. One token
+    // serves every attempt.
+    let authorization =
+        match vapid_authorization(vapid_key, &endpoint, vapid_subject, chrono::Utc::now()) {
+            Ok(authorization) => authorization,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to build VAPID signature");
+                return (SendOutcome::TransientFailure, 0);
+            }
+        };
 
     let body = match serde_json::to_vec(payload) {
         Ok(body) => body,
@@ -478,24 +471,20 @@ async fn send_with_retries(
         }
     };
 
-    // `WebPushMessage` isn't `Clone` (see this module's doc comment), so
-    // each attempt rebuilds a fresh message from the same payload bytes
-    // and a cloned `VapidSignature` (which IS `Clone`) rather than reusing
-    // one built message across attempts.
+    let topic = topic_for(&payload.tag);
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut message_builder = WebPushMessageBuilder::new(&subscription_info);
-        message_builder.set_payload(ContentEncoding::Aes128Gcm, &body);
-        message_builder.set_vapid_signature(signature.clone());
-        message_builder.set_ttl(options.ttl_secs);
-        message_builder.set_urgency(options.urgency);
-        if let Some(topic) = topic_for(&payload.tag) {
-            message_builder.set_topic(topic);
-        }
-
-        let message = match message_builder.build() {
-            Ok(message) => message,
+        // Encrypted afresh for each attempt, so no two requests share a
+        // content key.
+        let message = match encrypt(&subscription.p256dh, &subscription.auth, &body) {
+            Ok(body) => PushMessage {
+                endpoint: endpoint.clone(),
+                authorization: &authorization,
+                topic: topic.as_deref(),
+                options,
+                body,
+            },
             Err(err) => {
-                tracing::error!(error = ?err, "failed to build web push message");
+                tracing::error!(error = %err, "failed to build web push message");
                 return (SendOutcome::TransientFailure, attempt - 1);
             }
         };
@@ -527,11 +516,11 @@ async fn send_with_retries(
         }
         match after_failure(&err) {
             AfterFailure::Stop(outcome) => {
-                tracing::warn!(error = ?err.error(), attempt, ?outcome, "web push send failed");
+                tracing::warn!(error = ?err, attempt, ?outcome, "web push send failed");
                 return (outcome, attempt);
             }
             AfterFailure::Retry(reason) if attempt < MAX_ATTEMPTS => {
-                tracing::warn!(error = ?err.error(), attempt, reason, "web push send failed, retrying");
+                tracing::warn!(error = ?err, attempt, reason, "web push send failed, retrying");
                 metrics::counter!(
                     ds_runtime::metrics::metric_name("notifier_push_send_retry_total"),
                     "reason" => reason
@@ -539,7 +528,7 @@ async fn send_with_retries(
                 .increment(1);
             }
             AfterFailure::Retry(reason) => {
-                tracing::warn!(error = ?err.error(), attempt, reason, "web push send failed, giving up");
+                tracing::warn!(error = ?err, attempt, reason, "web push send failed, giving up");
             }
         }
     }
@@ -560,14 +549,17 @@ fn after_failure(err: &PushSendError) -> AfterFailure {
     match err {
         PushSendError::Connect(_) => AfterFailure::Retry("connect"),
         PushSendError::Unanswered(_) => AfterFailure::Stop(SendOutcome::Unknown),
-        PushSendError::Local(_) => AfterFailure::Stop(SendOutcome::TransientFailure),
-        PushSendError::Rejected { status, error } => {
-            let outcome = classify_web_push_error(error);
-            if outcome != SendOutcome::TransientFailure {
-                AfterFailure::Stop(outcome)
+        PushSendError::Local(_) | PushSendError::Header => {
+            AfterFailure::Stop(SendOutcome::TransientFailure)
+        }
+        PushSendError::Rejected { status, .. } => {
+            if is_expired(*status) {
+                AfterFailure::Stop(SendOutcome::Expired)
+            } else if *status == StatusCode::UNAUTHORIZED {
+                AfterFailure::Stop(SendOutcome::Unauthorized)
             } else if status.is_server_error() {
                 AfterFailure::Retry("server_error")
-            } else if *status == http::StatusCode::TOO_MANY_REQUESTS {
+            } else if *status == StatusCode::TOO_MANY_REQUESTS {
                 AfterFailure::Retry("too_many_requests")
             } else {
                 AfterFailure::Stop(SendOutcome::TransientFailure)
@@ -579,12 +571,11 @@ fn after_failure(err: &PushSendError) -> AfterFailure {
 /// The HTTP client push sends go through (L9 follow-up, 2026-09-27):
 /// `ds_runtime::outbound_endpoint_guard::public_only_client_builder`,
 /// i.e. a resolver that refuses private/internal/loopback answers at
-/// CONNECT time, plus no redirects. This replaces
-/// `web_push::HyperWebPushClient`, whose connector resolves the endpoint's
-/// name a second time after [`send_to_subscription`]'s own
-/// `validate_outbound_url` check -- and a 0-TTL rebinding name can answer
-/// differently the second time, so that check alone never constrained
-/// where the POST actually went. Built once per [`Pusher`] and reused
+/// CONNECT time, plus no redirects and no proxy. A plain client's
+/// connector would resolve the endpoint's name a second time after
+/// [`send_to_subscription`]'s own `validate_outbound_url` check, and a
+/// 0-TTL rebinding name can answer differently the second time, so that
+/// check alone doesn't constrain where the POST actually goes. Built once per [`Pusher`] and reused
 /// (connection pool). It has no retry policy beyond reqwest's default,
 /// which for HTTP/1 retries nothing that was sent.
 #[expect(
@@ -597,54 +588,67 @@ fn push_http_client() -> reqwest::Client {
         .expect("the push HTTP client's static configuration is always valid")
 }
 
-/// Most of a push service's error body read back for the log, same bound
-/// `web_push::HyperWebPushClient` applied (`MAX_RESPONSE_SIZE`, 64 KiB).
-const MAX_PUSH_RESPONSE_BYTES: usize = 64 * 1024;
+/// Most of a push service's error body read back for the log.
+const MAX_PUSH_RESPONSE_BYTES: usize = 4096;
 
+/// Why one attempt failed. It is logged as it is, so nothing in it may name
+/// the endpoint beyond its host: every `reqwest::Error` is stripped of its
+/// URL, and a push service's text goes through [`redact`].
 #[derive(Debug)]
 enum PushSendError {
     /// Resolution (including a [`ds_runtime::outbound_endpoint_guard::PublicOnlyResolver`]
     /// refusal), TCP connect or TLS handshake failed: the request was never
     /// sent. Retried.
-    Connect(reqwest::Error),
+    Connect(#[expect(dead_code, reason = "only logged")] reqwest::Error),
     /// The connection failed after the request was handed to it: the push
     /// service may have it. [`SendOutcome::Unknown`], not retried.
-    Unanswered(reqwest::Error),
+    Unanswered(#[expect(dead_code, reason = "only logged")] reqwest::Error),
     /// The request could not be built: it would fail the same way again.
-    Local(reqwest::Error),
-    /// The push service answered with a non-success status, classified by
-    /// `web_push`'s own `parse_response`.
+    Local(#[expect(dead_code, reason = "only logged")] reqwest::Error),
+    /// The same, for the `Authorization` header.
+    Header,
+    /// The push service answered with a non-success status.
     Rejected {
-        status: http::StatusCode,
-        error: web_push::WebPushError,
+        status: StatusCode,
+        #[expect(dead_code, reason = "only logged")]
+        response: String,
     },
 }
 
-impl PushSendError {
-    /// The underlying error, for the log.
-    fn error(&self) -> &dyn std::fmt::Debug {
-        match self {
-            Self::Connect(err) | Self::Unanswered(err) | Self::Local(err) => err,
-            Self::Rejected { error, .. } => error,
-        }
-    }
+/// One push, encrypted and ready to post.
+struct PushMessage<'a> {
+    endpoint: url::Url,
+    /// A credential: never log it.
+    authorization: &'a str,
+    topic: Option<&'a str>,
+    options: DeliveryOptions,
+    body: Vec<u8>,
 }
 
-/// One push POST: `web_push`'s own `build_request` (headers, encrypted
-/// body) sent through the [`Pusher`]'s client, and its own `parse_response`
-/// on a failure -- the same two halves `HyperWebPushClient::send` used,
-/// with only the transport swapped.
+/// One push POST (RFC 8030 §5) through the [`Pusher`]'s client.
 async fn send_message(
     client: &reqwest::Client,
-    message: WebPushMessage,
+    message: PushMessage<'_>,
 ) -> Result<(), PushSendError> {
-    let request: http::Request<Vec<u8>> = web_push::request_builder::build_request(message);
-    let (parts, body) = request.into_parts();
-    let mut builder = client.post(parts.uri.to_string());
-    for (name, value) in &parts.headers {
-        builder = builder.header(name.as_str(), value.as_bytes());
+    let mut authorization =
+        HeaderValue::from_str(message.authorization).map_err(|_| PushSendError::Header)?;
+    authorization.set_sensitive(true);
+    let mut request = client
+        .post(message.endpoint.clone())
+        .header(HeaderName::from_static("ttl"), message.options.ttl_secs)
+        .header(
+            HeaderName::from_static("urgency"),
+            message.options.urgency.as_str(),
+        )
+        .header(CONTENT_ENCODING, "aes128gcm")
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(AUTHORIZATION, authorization);
+    if let Some(topic) = message.topic {
+        request = request.header(HeaderName::from_static("topic"), topic);
     }
-    let mut response = builder.body(body).send().await.map_err(|err| {
+    let mut response = request.body(message.body).send().await.map_err(|err| {
+        // The error names the URL it was for.
+        let err = err.without_url();
         if err.is_connect() {
             PushSendError::Connect(err)
         } else if err.is_builder() {
@@ -653,8 +657,7 @@ async fn send_message(
             PushSendError::Unanswered(err)
         }
     })?;
-    let status = http::StatusCode::from_u16(response.status().as_u16())
-        .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    let status = response.status();
     if status.is_success() {
         // Accepted. Its body is not used, so failing to read one must not
         // turn an accepted push into a failure (and a resend).
@@ -669,42 +672,100 @@ async fn send_message(
             Ok(None) | Err(_) => break,
         }
     }
-    response_body.truncate(MAX_PUSH_RESPONSE_BYTES);
-    web_push::request_builder::parse_response(status, response_body)
-        .map_err(|error| PushSendError::Rejected { status, error })
+    Err(PushSendError::Rejected {
+        status,
+        response: redact(&response_body, &message.endpoint),
+    })
 }
-/// Whether a single push attempt's `WebPushError` means this SUBSCRIPTION
-/// itself can never be delivered to again (prune it), or merely that this
-/// one attempt failed for a reason that might not recur (a transient
-/// failure; whether it is retried at once is [`after_failure`]'s call).
+
+/// The most of a push service's error text that is logged, in characters.
+const MAX_LOGGED_RESPONSE_CHARS: usize = 300;
+
+/// The longest unbroken run of token characters logged from a response.
+/// Error codes and words are shorter; endpoint tokens, keys and JWTs are
+/// longer.
+const MAX_LOGGED_RUN_BYTES: usize = 32;
+
+/// A push service's error text, safe to log. A service can quote the request
+/// back (a 404 page naming the path, an "invalid token" naming the token),
+/// and the endpoint is a capability URL. So a run of token characters is
+/// left out if it holds any part of the endpoint's path or query, or if it
+/// is long, whatever it is.
+///
+/// Both the answer and the endpoint are someone else's choice, so the work
+/// is bounded: only the answer's first [`MAX_PUSH_RESPONSE_BYTES`] are read,
+/// each distinct part is looked for once and only in the answer itself, and
+/// nothing left out is looked at again.
+fn redact(response: &[u8], endpoint: &url::Url) -> String {
+    let cut = response.len() >= MAX_PUSH_RESPONSE_BYTES;
+    let text = String::from_utf8_lossy(&response[..response.len().min(MAX_PUSH_RESPONSE_BYTES)]);
+    let query = endpoint.query().unwrap_or_default();
+    let secrets: std::collections::HashSet<&str> = endpoint
+        .path()
+        .split('/')
+        .chain(query.split(['&', '=']))
+        // A shorter one is a word such as "send" or "wpush", not a secret.
+        .filter(|part| part.len() >= 8)
+        .collect();
+    let mut secret = vec![false; text.len()];
+    for part in secrets {
+        for (start, _) in text.match_indices(part) {
+            secret[start..start + part.len()].fill(true);
+        }
+    }
+
+    let in_run =
+        |at: usize, c: char| secret[at] || c.is_ascii_alphanumeric() || "-_=+%:.~".contains(c);
+    let mut out = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, first)) = chars.peek() {
+        if !in_run(start, first) {
+            out.push(first);
+            chars.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some((at, c)) = chars.next_if(|&(at, c)| in_run(at, c)) {
+            end = at + c.len_utf8();
+        }
+        // A run the cut went through may be the start of something longer.
+        let unfinished = cut && end == text.len();
+        if unfinished || end - start > MAX_LOGGED_RUN_BYTES || secret[start..end].contains(&true) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&text[start..end]);
+        }
+    }
+    out.chars().take(MAX_LOGGED_RESPONSE_CHARS).collect()
+}
+
+/// Whether a push service's answer means this SUBSCRIPTION itself can never
+/// be delivered to again (prune it), or merely that this one attempt failed
+/// for a reason that might not recur (a transient failure; whether it is
+/// retried at once is [`after_failure`]'s call).
 ///
 /// **The bug this closes.** Before this function existed,
-/// `send_to_subscription` only recognised `EndpointNotValid`/
-/// `EndpointNotFound` (410 Gone / 404 Not Found -- "this endpoint no longer
-/// exists," the textbook signal every push service documents for a device
-/// that unsubscribed or was wiped) as permanent. Every OTHER error,
-/// including `Unauthorized` (401), fell into the catch-all "log and retry
-/// next cycle" branch -- retried forever, with no cap, since this crate
-/// deliberately has no dead-letter queue or failure counter (a genuinely
-/// transient 5xx/timeout is expected to eventually succeed on its own).
+/// `send_to_subscription` only recognised 410 Gone and 404 Not Found ("this
+/// endpoint no longer exists," the textbook signal every push service
+/// documents for a device that unsubscribed or was wiped) as permanent.
+/// Every OTHER error, including 401 Unauthorized, fell into the catch-all
+/// "log and retry next cycle" branch -- retried forever, with no cap, since
+/// this crate deliberately has no dead-letter queue or failure counter (a
+/// genuinely transient 5xx/timeout is expected to eventually succeed on its
+/// own).
 ///
-/// `Unauthorized` is told apart because it can be either. RFC 8292 §4.2
-/// binds a subscription to the VAPID key it was made with, so after a key
-/// rotation the old subscriptions are refused for good, and only the browser
-/// subscribing again mends that. But Mozilla documents its 401 as an invalid
-/// or missing `Authorization` header, and FCM as an invalid or missing web
-/// push key (it documents a key that doesn't match the subscription as a
-/// 403): faults of ours, which every subscription would meet at once. So
-/// `push_queue` deletes on a 401 only when the same push service has
-/// accepted a push for another subscription since
-/// (`push_service::AcceptedOrigins`). A 403 never deletes.
-fn classify_web_push_error(err: &web_push::WebPushError) -> SendOutcome {
-    match err {
-        web_push::WebPushError::EndpointNotValid(_)
-        | web_push::WebPushError::EndpointNotFound(_) => SendOutcome::Expired,
-        web_push::WebPushError::Unauthorized(_) => SendOutcome::Unauthorized,
-        _ => SendOutcome::TransientFailure,
-    }
+/// 401 is told apart ([`SendOutcome::Unauthorized`]) because it can be
+/// either. RFC 8292 §4.2 binds a subscription to the VAPID key it was made
+/// with, so after a key rotation the old subscriptions are refused for
+/// good, and only the browser subscribing again mends that. But Mozilla
+/// documents its 401 as an invalid or missing `Authorization` header, and
+/// FCM as an invalid or missing web push key (it documents a key that
+/// doesn't match the subscription as a 403): faults of ours, which every
+/// subscription would meet at once. So `push_queue` deletes on a 401 only
+/// when the same push service has accepted a push for another subscription
+/// since (`push_service::AcceptedOrigins`). A 403 never deletes.
+fn is_expired(status: StatusCode) -> bool {
+    matches!(status, StatusCode::GONE | StatusCode::NOT_FOUND)
 }
 
 #[cfg(test)]
@@ -723,62 +784,304 @@ pub(crate) mod tests {
         assert_eq!(endpoint_host("not a url"), "(unparseable)");
     }
 
-    /// A real `WebPushError` for `status`, straight from `web-push`'s own
-    /// status-code classifier (`web_push::request_builder::parse_response`)
-    /// -- NOT hand-constructed. `web_push::error::ErrorInfo` (the payload
-    /// every interesting `WebPushError` variant carries) is not publicly
-    /// reachable outside that crate at all (`mod error;` is private, and
-    /// nothing re-exports the type), so a test in this crate cannot build
-    /// `WebPushError::Unauthorized(ErrorInfo { .. })` by hand -- driving the
-    /// crate's own public entry point is the only way to get one, and it
-    /// has the added benefit of testing this module's classification against
-    /// the real status-to-error mapping rather than an assumption about it.
-    fn web_push_error_for(status: http::StatusCode) -> web_push::WebPushError {
-        web_push::request_builder::parse_response(status, Vec::new())
-            .expect_err("every status this test passes is a non-2xx WebPushError")
+    #[test]
+    fn only_gone_and_not_found_expire_a_subscription() {
+        for (status, expired) in [
+            // The device unsubscribed or was wiped.
+            (StatusCode::GONE, true),
+            (StatusCode::NOT_FOUND, true),
+            // One subscription bound to a key pair this crate no longer signs
+            // with, or every send refused: `push_queue` tells which.
+            (StatusCode::UNAUTHORIZED, false),
+            // This crate's own bug or a one-off payload issue, not evidence
+            // that the subscription itself is unreachable.
+            (StatusCode::BAD_REQUEST, false),
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::PAYLOAD_TOO_LARGE, false),
+            (StatusCode::TOO_MANY_REQUESTS, false),
+            (StatusCode::INTERNAL_SERVER_ERROR, false),
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+        ] {
+            assert_eq!(is_expired(status), expired, "{status}");
+        }
+    }
+
+    /// The whole path against a mock push service that behaves as a real one
+    /// and a browser do: for every answer, it checks the request's headers,
+    /// verifies the VAPID token and decrypts the body (`web_push::receiver`,
+    /// which shares no code with the sender), and the outcome and the number
+    /// of attempts are the ones `push_queue` relies on.
+    #[tokio::test]
+    async fn a_mock_push_service_reads_every_attempt_whatever_it_answers() {
+        use crate::web_push::receiver;
+
+        for (status, outcome, attempts) in [
+            (201, SendOutcome::Sent, 1),
+            (200, SendOutcome::Sent, 1),
+            (202, SendOutcome::Sent, 1),
+            (301, SendOutcome::TransientFailure, 1),
+            (400, SendOutcome::TransientFailure, 1),
+            (401, SendOutcome::Unauthorized, 1),
+            (403, SendOutcome::TransientFailure, 1),
+            (404, SendOutcome::Expired, 1),
+            (410, SendOutcome::Expired, 1),
+            (413, SendOutcome::TransientFailure, 1),
+            (429, SendOutcome::TransientFailure, MAX_ATTEMPTS),
+            (500, SendOutcome::TransientFailure, MAX_ATTEMPTS),
+            (502, SendOutcome::TransientFailure, MAX_ATTEMPTS),
+            (503, SendOutcome::TransientFailure, MAX_ATTEMPTS),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(status)
+                        // Neither is acted on: a `Retry-After` is not waited
+                        // for (the test would time out), and a redirect is
+                        // not followed.
+                        .insert_header("retry-after", "3600")
+                        .insert_header("location", "/elsewhere"),
+                )
+                .mount(&server)
+                .await;
+            let subscription = PushSubscriptionRow {
+                id: 1,
+                endpoint: format!("{}/wpush/v2/token?a=b", server.uri()),
+                p256dh: receiver::P256DH.to_string(),
+                auth: receiver::AUTH.to_string(),
+            };
+            let options = DeliveryOptions {
+                ttl_secs: 600,
+                urgency: Urgency::High,
+            };
+
+            let before = chrono::Utc::now().timestamp();
+            let sent = send_with_retries(
+                &push_http_client(),
+                &test_vapid_key(),
+                "mailto:test@example.com",
+                &subscription,
+                &payload(),
+                options,
+                TEST_GENEROUS_TIMEOUT,
+            )
+            .await;
+            let after = chrono::Utc::now().timestamp();
+            assert_eq!(sent, (outcome, attempts), "status {status}");
+
+            let requests = server.received_requests().await.expect("requests");
+            assert_eq!(requests.len(), attempts as usize, "status {status}");
+            let mut bodies = std::collections::HashSet::new();
+            for request in requests {
+                assert_eq!(request.method.as_str(), "POST");
+                assert_eq!(request.url.path(), "/wpush/v2/token");
+                assert_eq!(request.url.query(), Some("a=b"));
+                let header = |name: &str| {
+                    let values: Vec<_> = request.headers.get_all(name).iter().collect();
+                    assert_eq!(values.len(), 1, "one {name} header");
+                    values[0].to_str().expect("ASCII").to_string()
+                };
+                assert_eq!(header("ttl"), "600");
+                assert_eq!(header("urgency"), "high");
+                assert_eq!(header("topic"), topic_for("tag").unwrap());
+                assert_eq!(header("content-encoding"), "aes128gcm");
+                assert_eq!(header("content-type"), "application/octet-stream");
+                assert_eq!(header("content-length"), request.body.len().to_string());
+
+                let claims =
+                    receiver::verify_vapid(&header("authorization"), test_vapid_key().public_key());
+                assert_eq!(claims["aud"], server.uri());
+                assert_eq!(claims["sub"], "mailto:test@example.com");
+                let expires = claims["exp"].as_i64().expect("exp");
+                assert!(expires > after && expires <= before + 24 * 3600);
+
+                assert_eq!(
+                    receiver::decrypt_push(&request.body),
+                    serde_json::to_vec(&payload()).unwrap()
+                );
+                assert!(
+                    bodies.insert(request.body),
+                    "each attempt is encrypted anew"
+                );
+            }
+        }
+    }
+
+    /// A payload over the limit is refused here, before any request.
+    #[tokio::test]
+    async fn an_oversized_payload_is_never_sent() {
+        let server = wiremock::MockServer::start().await;
+        let subscription = PushSubscriptionRow {
+            id: 1,
+            endpoint: format!("{}/push-endpoint", server.uri()),
+            p256dh: TEST_P256DH.to_string(),
+            auth: TEST_AUTH.to_string(),
+        };
+        let payload = NotificationPayload {
+            body: "a".repeat(crate::web_push::MAX_PAYLOAD_BYTES),
+            ..payload()
+        };
+        let sent = send_with_retries(
+            &push_http_client(),
+            &test_vapid_key(),
+            "mailto:test@example.com",
+            &subscription,
+            &payload,
+            test_options(),
+            TEST_GENEROUS_TIMEOUT,
+        )
+        .await;
+        assert_eq!(sent, (SendOutcome::TransientFailure, 0));
+        assert_eq!(server.received_requests().await.expect("requests").len(), 0);
+    }
+
+    /// Nothing a send logs, in any failure, contains the endpoint's path,
+    /// the subscription's keys, the VAPID token or the payload, even when
+    /// the push service quotes the request back.
+    #[tokio::test]
+    async fn no_failure_logs_the_endpoint_the_keys_or_the_payload() {
+        const SECRET: &str = "c2VjcmV0LWVuZHBvaW50LXRva2Vu";
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let quoting = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(|request: &wiremock::Request| {
+                let authorization = request.headers["authorization"].to_str().expect("ASCII");
+                wiremock::ResponseTemplate::new(503).set_body_string(format!(
+                    "BadJwtToken: {} was refused, {authorization}",
+                    request.url
+                ))
+            })
+            .mount(&quoting)
+            .await;
+        let hangs_up = SilentServer::start(Silence::HangUp).await;
+        let hangs = SilentServer::start(Silence::Hang).await;
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+
+        // tracing caches which log lines anyone listens to. With exactly one
+        // subscriber alive it asks only the thread that first reaches a line,
+        // so a test on another thread could switch a line off for this one; a
+        // second subscriber makes it ask them all.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+
+        for (origin, timeout, logged) in [
+            (quoting.uri(), TEST_GENEROUS_TIMEOUT, "BadJwtToken"),
+            (
+                format!("http://127.0.0.1:{}", hangs_up.port),
+                TEST_GENEROUS_TIMEOUT,
+                "Unanswered",
+            ),
+            (
+                format!("http://127.0.0.1:{}", hangs.port),
+                Duration::from_millis(500),
+                "timed out",
+            ),
+            (
+                format!("http://127.0.0.1:{closed_port}"),
+                TEST_GENEROUS_TIMEOUT,
+                "Connect",
+            ),
+        ] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            send_with_retries(
+                &push_http_client(),
+                &test_vapid_key(),
+                "mailto:test@example.com",
+                &PushSubscriptionRow {
+                    id: 1,
+                    endpoint: format!("{origin}/fcm/send/{SECRET}"),
+                    p256dh: TEST_P256DH.to_string(),
+                    auth: TEST_AUTH.to_string(),
+                },
+                &NotificationPayload {
+                    body: "private words".to_string(),
+                    ..payload()
+                },
+                test_options(),
+                timeout,
+            )
+            .await;
+            drop(guard);
+
+            let log = String::from_utf8(log.0.lock().expect("log").clone()).expect("UTF-8");
+            assert!(log.contains(logged), "{logged}: {log}");
+            for secret in [
+                SECRET,
+                TEST_P256DH,
+                TEST_AUTH,
+                "private words",
+                // A JWT's header, and so any token.
+                "eyJ",
+            ] {
+                assert!(!log.contains(secret), "{secret}: {log}");
+            }
+        }
     }
 
     #[test]
-    fn a_gone_or_not_found_endpoint_is_treated_as_permanently_expired() {
+    fn a_logged_response_keeps_its_words_and_loses_its_tokens() {
+        let endpoint =
+            url::Url::parse("https://push.example.com/v2/short-token?key=k1234567").expect("a URL");
         assert_eq!(
-            classify_web_push_error(&web_push_error_for(http::StatusCode::GONE)),
-            SendOutcome::Expired,
-            "410 Gone -- the device unsubscribed or was wiped"
+            redact(
+                br#"{"code":403,"errno":109,"message":"BadJwtToken for /v2/short-token k1234567"}"#,
+                &endpoint
+            ),
+            r#"{"code":403,"errno":109,"message":"BadJwtToken for /v2/[redacted] [redacted]"}"#
         );
         assert_eq!(
-            classify_web_push_error(&web_push_error_for(http::StatusCode::NOT_FOUND)),
-            SendOutcome::Expired,
-            "404 Not Found -- same permanent-gone signal as 410"
+            redact(
+                format!("no {} here", "aB3-".repeat(9)).as_bytes(),
+                &endpoint
+            ),
+            "no [redacted] here"
         );
+        assert_eq!(redact("word ".repeat(200).as_bytes(), &endpoint).len(), 300);
     }
 
+    /// The endpoint's parts and the answer are both chosen elsewhere: the
+    /// work and the output stay small whatever they are.
     #[test]
-    fn an_unauthorized_response_is_told_apart_from_an_expired_one() {
-        // One subscription bound to a key pair this crate no longer signs
-        // with, or every send refused: `push_queue` tells which.
+    fn redacting_a_response_is_bounded() {
+        // Parts found in the replacement itself, over and over.
+        let endpoint = format!("https://push.example.com/{}", "redacted/".repeat(200));
+        let endpoint = url::Url::parse(&endpoint).expect("a URL");
         assert_eq!(
-            classify_web_push_error(&web_push_error_for(http::StatusCode::UNAUTHORIZED)),
-            SendOutcome::Unauthorized
+            redact(b"was redacted here", &endpoint),
+            "was [redacted] here"
         );
-    }
 
-    #[test]
-    fn a_server_error_is_still_transient_and_worth_retrying() {
-        assert_eq!(
-            classify_web_push_error(&web_push_error_for(http::StatusCode::INTERNAL_SERVER_ERROR)),
-            SendOutcome::TransientFailure
-        );
-    }
+        // Nothing past the cut is looked at, and a run the cut goes through
+        // is left out even though what remains of it is short.
+        let mut response = " ".repeat(MAX_PUSH_RESPONSE_BYTES - 5) + "abcdefgh";
+        response = response.replacen(' ', "x", 1) + &" more".repeat(1_000_000);
+        let logged = redact(response.as_bytes(), &endpoint);
+        assert_eq!(logged.len(), MAX_LOGGED_RESPONSE_CHARS);
+        let token = "a".repeat(MAX_PUSH_RESPONSE_BYTES - 6) + " " + "abcdefgh";
+        assert_eq!(redact(token.as_bytes(), &endpoint), "[redacted] [redacted]");
 
-    #[test]
-    fn a_bad_request_is_still_transient_not_a_subscription_level_failure() {
-        // A malformed request is this crate's own bug (or a one-off payload
-        // issue), not evidence the SUBSCRIPTION itself is unreachable --
-        // must not be pruned on this signal.
-        assert_eq!(
-            classify_web_push_error(&web_push_error_for(http::StatusCode::BAD_REQUEST)),
-            SendOutcome::TransientFailure
-        );
+        // Bytes that are not UTF-8, cut or not.
+        assert_eq!(redact(&[0xff, b' ', 0xc3], &endpoint), "\u{fffd} \u{fffd}");
+        redact(&[0xc3; 10_000], &endpoint);
     }
 
     // A real (freshly generated, single-purpose-for-this-test) P-256 EC
@@ -786,7 +1089,7 @@ pub(crate) mod tests {
     // output verbatim -- signing needs a real,
     // parseable SEC1 EC key to get past signature-building and actually
     // reach the network call this test means to exercise; a bogus/empty
-    // string would fail at `signature_builder.build()`, before
+    // string would fail at `VapidKey::parse`, before
     // `PUSH_SEND_TIMEOUT` is ever in play, and the test would pass for the
     // wrong reason.
     pub(crate) const TEST_VAPID_PRIVATE_KEY_PEM: &str = "-----BEGIN EC PRIVATE KEY-----
@@ -804,16 +1107,15 @@ MyG+KKTT16anfp8nwB3M0QVuDOSRKYCrdw==
 
     // A real, correctly-shaped P-256 uncompressed point (65 bytes, leading
     // 0x04) / 16-byte auth secret, base64url-no-padding -- same reasoning
-    // as `TEST_VAPID_PRIVATE_KEY_PEM` above: `set_payload`'s AES-128-GCM
-    // encryption step needs real-shaped key material to get past message
+    // as `TEST_VAPID_PRIVATE_KEY_PEM` above: the AES-128-GCM encryption
+    // step needs real-shaped key material to get past message
     // building and actually reach the network call.
     pub(crate) const TEST_P256DH: &str =
         "BElgNxkQ0haRG9SKY_JeamLar9TZiJi-17S3_yCr7BfS8e2CU0ahMb3FiZEfdtvc-cdK2euyDsiOYvbsRdrZ7ug";
     pub(crate) const TEST_AUTH: &str = "sXOd9HnSDnFaPZIqFzICvw";
 
     /// M2 regression (2026-09 security/bug review): before this fix,
-    /// nothing wrapped `HyperWebPushClient::send` -- whose own doc comment
-    /// literally says "Never times out" -- so a subscription endpoint that
+    /// nothing bounded a send, so a subscription endpoint that
     /// accepted the connection and then never responded (exactly what an
     /// authenticated user's own tarpit server can do on demand, per
     /// `PUSH_SEND_TIMEOUT`'s own doc comment) hung this call forever,
@@ -1104,8 +1406,8 @@ MyG+KKTT16anfp8nwB3M0QVuDOSRKYCrdw==
         assert_eq!(outcome, SendOutcome::TransientFailure);
     }
 
-    /// The swapped-in transport still speaks the protocol: a 201 is Sent
-    /// and a 410 is Expired, straight through `web_push::parse_response`.
+    /// A 201 is Sent and a 410 is Expired, through the entry point without
+    /// the retry count.
     #[tokio::test]
     async fn the_reqwest_transport_classifies_success_and_gone() {
         for (status, expected) in [(201, SendOutcome::Sent), (410, SendOutcome::Expired)] {
@@ -1144,8 +1446,7 @@ MyG+KKTT16anfp8nwB3M0QVuDOSRKYCrdw==
     }
 
     /// Every push carries its `TTL` and `Urgency` headers, so a push
-    /// service drops it after the TTL instead of web-push's own 28-day
-    /// default.
+    /// service drops it after the TTL.
     #[tokio::test]
     async fn a_push_carries_its_ttl_and_urgency() {
         for (options, ttl, urgency) in [

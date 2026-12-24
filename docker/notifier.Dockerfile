@@ -3,9 +3,8 @@
 # docker/aggregator.Dockerfile's shape exactly (no HTTP surface, same
 # builder pin, same generated builder stages). Its build
 # needs libssl-dev/pkg-config (in the shared chef stage's package list,
-# scripts/gen-rust-dockerfiles.py), for the web-push crate's OpenSSL
-# dependency (confirmed by this
-# plan's own Status note) -- the same requirement docker/trust-consumer.Dockerfile
+# scripts/gen-rust-dockerfiles.py), for the openssl crate (native-tls, ece
+# and the VAPID signature) -- the same requirement docker/trust-consumer.Dockerfile
 # already documents for its own, unrelated reason (rdkafka's sasl2-sys).
 #
 # libssl3 in the runtime stage: unlike docker/aggregator.Dockerfile (which
@@ -15,7 +14,7 @@
 # docker/trust-consumer.Dockerfile's precedent: `ldd` against a locally
 # built (non-container) `notifier` binary on this build host confirmed a
 # real dynamic dependency on `libssl`/`libcrypto` (native-tls, used by both
-# sqlx's tls-native-tls feature and web-push's hyper-tls). No Docker
+# sqlx's tls-native-tls feature and reqwest's native-tls). No Docker
 # daemon was available in the sandbox this Dockerfile was authored in, so
 # the container-image-specific `ldd` check this plan's Task 7 Step 2
 # describes (`docker run --rm --entrypoint ldd <tag> /usr/local/bin/notifier`)

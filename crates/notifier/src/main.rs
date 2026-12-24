@@ -19,6 +19,7 @@ mod send;
 mod settings_db_tests;
 mod skip_check;
 mod vapid_key;
+mod web_push;
 mod webhook;
 #[cfg(all(test, feature = "insecure-test-egress"))]
 mod webhook_e2e_tests;
@@ -177,6 +178,15 @@ async fn run() -> anyhow::Result<()> {
         format = vapid_key.format().as_str(),
         "VAPID private key loaded"
     );
+
+    // A warning, not a refusal to start: some push services accept any
+    // subject, so a running notifier may be delivering with this one.
+    if !web_push::is_contact(&config.vapid_subject) {
+        tracing::warn!(
+            "VAPID_SUBJECT is not a mailto: or https: address (RFC 8292); some push services \
+             refuse every push signed with it"
+        );
+    }
 
     if config.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;

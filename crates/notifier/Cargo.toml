@@ -32,20 +32,23 @@ sqlx = { version = "0.8.6", features = ["chrono", "json", "macros", "postgres", 
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 metrics = "0.24"
 tracing = "0.1.44"
-# No client feature at all: `default-features = false` drops the default
-# `isahc-client` (a libcurl wrapper), and `hyper-client` is no longer used
-# either -- sends go through `reqwest` below via web-push's own
-# client-agnostic `request_builder` (see `send.rs::send_message` for why:
-# L9, the transport's resolver must enforce the SSRF guard itself).
-web-push = { version = "0.11", default-features = false }
+# The Web Push message body, RFC 8291 `aes128gcm` (`web_push`): Mozilla's
+# crate, the one web-push used until DS-1014. Its default features are its
+# OpenSSL backend and serde on its key types; only the first is needed.
+ece = { version = "2.4.2", default-features = false, features = ["backend-openssl"] }
+# Parses the VAPID key and makes its ES256 signature (`vapid_key`). Already
+# linked in by `ece` and by native-tls (reqwest, sqlx).
+openssl = "0.10.81"
 # The push transport itself (L9 follow-up): `ds-runtime`'s public-only-resolver
 # client. Same version/features `ds-runtime` already builds, so no new crate.
 reqwest = { version = "0.13.4", default-features = false, features = ["native-tls"] }
-# `web_push::request_builder::build_request`/`parse_response` speak
-# http 0.2 types; same `0.2` web-push itself pins.
-http = "0.2"
 
 [dev-dependencies]
+# The tests' push service and browser (`web_push::receiver`): verifies the
+# VAPID token and decrypts the body with an implementation that shares no
+# code with the OpenSSL and `ece` that made them. Already in Cargo.lock (the
+# aggregator's rustls).
+aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc", "aws-lc-sys"] }
 # The shared DB-test fixtures (`ds_store::test_support`: `FixtureCleanup`,
 # `assert_synthetic_date`) for `settings_db_tests`.
 ds-store = { workspace = true, features = ["test-support"] }
