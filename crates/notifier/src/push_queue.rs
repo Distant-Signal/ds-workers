@@ -2543,6 +2543,31 @@ mod tests {
         queue.shutdown(Duration::from_secs(1)).await;
     }
 
+    /// A device the sender can't encrypt for costs the user nothing on their
+    /// others, and is kept.
+    #[tokio::test]
+    async fn a_device_that_cannot_be_sent_to_leaves_the_others_alone() {
+        let fine = healthy(201).await;
+        let endpoint = format!("{}/p", fine.uri());
+        let backend = FakeBackend::new(Duration::from_secs(5))
+            .with_subscription("u", 1, &endpoint)
+            .with_subscription("u", 2, &endpoint)
+            .with_subscription("u", 3, &endpoint);
+        {
+            let mut subscriptions = lock(&backend.subscriptions);
+            let devices = subscriptions.get_mut("u").expect("three devices");
+            devices[0].p256dh = crate::web_push::receiver::other_encoding();
+            devices[1].auth = "AAAA".to_string();
+        }
+        let queue = PushQueue::start(backend, config());
+        queue.enqueue(line_job("u", "L", 2));
+        queue.wait_idle().await;
+        assert_eq!(fine.received_requests().await.expect("requests").len(), 1);
+        assert_eq!(recorded(&queue).len(), 1, "delivered");
+        assert!(lock(&queue.shared.backend.deleted).is_empty());
+        queue.shutdown(Duration::from_secs(1)).await;
+    }
+
     /// Shutdown drains what it can within the grace period...
     #[tokio::test]
     async fn shutdown_drains_queued_jobs_within_the_grace_period() {

@@ -145,7 +145,7 @@ impl WebhookEvent {
             body: payload.body.clone(),
             path: payload.url.clone(),
             tag: payload.tag.clone(),
-            urgent: matches!(delivered.push_class().urgency, web_push::Urgency::High),
+            urgent: matches!(delivered.push_class().urgency, crate::send::Urgency::High),
             decided_at,
         })
     }

@@ -61,16 +61,5 @@
       "automerge": true,
       "automergeType": "pr",
     },
-    {
-      // notifier's direct `http` dependency exists only to name the types
-      // web_push::request_builder takes and returns, and web-push (0.11.0,
-      // the latest) is on http 0.2. http 1 there can't compile (#32). Lift
-      // this once web-push moves to http 1. (Moved from the monorepo.)
-      "matchManagers": ["cargo"],
-      "matchFileNames": ["crates/notifier/Cargo.toml"],
-      "matchPackageNames": ["http"],
-      "matchUpdateTypes": ["major"],
-      "enabled": false,
-    },
   ],
 }

@@ -1,9 +1,8 @@
 //! Parses `VAPID_PRIVATE_KEY` once, at startup, in whichever of the common
 //! formats it arrived in, and checks it against `VAPID_PUBLIC_KEY`.
 //!
-//! Why several formats: `web_push::VapidSignatureBuilder::from_pem` only
-//! takes a well-formed PEM, and failed on every send with
-//! `MissingCryptoKeys` when the secret held something else -- most often
+//! Why several formats: the notifier once took only a well-formed PEM, and
+//! failed on every send when the secret held something else -- most often
 //! the raw base64url key `npx web-push generate-vapid-keys` prints, or a
 //! PEM whose newlines were flattened into literal `\n` or spaces on the way
 //! into a Secret. Rotating the key to fix the format would invalidate every
@@ -17,6 +16,10 @@
 //! 3. `base64url-raw`: the raw 32-byte P-256 private scalar, base64url or
 //!    standard base64, with or without `=` padding.
 //!
+//! However it arrives, only the private scalar is kept, and the public key is
+//! derived from it. OpenSSL does the parsing, the curve arithmetic and the
+//! ES256 signature; nothing here is a primitive of our own.
+//!
 //! No error or log line here ever contains key material.
 
 use std::fmt;
@@ -25,7 +28,13 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use web_push::{PartialVapidSignatureBuilder, SubscriptionInfo, VapidSignatureBuilder};
+use openssl::bn::{BigNum, BigNumContext, BigNumRef};
+use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
+use openssl::ecdsa::EcdsaSig;
+use openssl::error::ErrorStack;
+use openssl::nid::Nid;
+use openssl::pkey::{PKey, Private};
+use openssl::sha::sha256;
 
 /// What every "unrecognised key" error tells the operator.
 pub(crate) const ACCEPTED_FORMATS: &str = "PEM (SEC1 \"EC PRIVATE KEY\" or PKCS#8 \
@@ -90,7 +99,9 @@ impl std::error::Error for VapidKeyError {}
 /// an `Arc` bump.
 #[derive(Clone)]
 pub(crate) struct VapidKey {
-    builder: Arc<PartialVapidSignatureBuilder>,
+    key: Arc<EcKey<Private>>,
+    /// The uncompressed (65-byte) public key.
+    public_key: Arc<[u8]>,
     format: VapidKeyFormat,
 }
 
@@ -107,13 +118,16 @@ impl VapidKey {
     /// Parses `input` in the first accepted format that fits.
     pub(crate) fn parse(input: &str) -> Result<Self, VapidKeyError> {
         let input = strip_matching_quotes(input.trim());
-        let (builder, format) = if input.contains("-----BEGIN") {
+        let (scalar, format) = if input.contains("-----BEGIN") {
             parse_pem(input)?
         } else {
             (parse_raw_base64(input)?, VapidKeyFormat::Base64UrlRaw)
         };
+        let (key, public_key) =
+            key_pair(&scalar).map_err(|_| VapidKeyError::UnrecognisedPrivateKey)?;
         Ok(Self {
-            builder: Arc::new(builder),
+            key: Arc::new(key),
+            public_key: public_key.into(),
             format,
         })
     }
@@ -123,8 +137,8 @@ impl VapidKey {
     }
 
     /// The uncompressed (65-byte) public key this private key derives.
-    pub(crate) fn public_key(&self) -> Vec<u8> {
-        self.builder.get_public_key()
+    pub(crate) fn public_key(&self) -> &[u8] {
+        &self.public_key
     }
 
     /// Refuses a `VAPID_PUBLIC_KEY` that is not this key's own public key.
@@ -138,23 +152,49 @@ impl VapidKey {
         }
     }
 
-    /// A signature builder for one subscription.
-    pub(crate) fn signature_builder<'a>(
-        &self,
-        subscription_info: &'a SubscriptionInfo,
-    ) -> VapidSignatureBuilder<'a> {
-        PartialVapidSignatureBuilder::clone(&self.builder).add_sub_info(subscription_info)
+    /// The ES256 signature of `message` (RFC 7518 §3.4): ECDSA over its
+    /// SHA-256, as `r` then `s`, each padded to 32 bytes.
+    pub(crate) fn sign_es256(&self, message: &[u8]) -> Result<Vec<u8>, ErrorStack> {
+        let signature = EcdsaSig::sign(&sha256(message), &self.key)?;
+        let mut out = signature.r().to_vec_padded(32)?;
+        out.extend(signature.s().to_vec_padded(32)?);
+        Ok(out)
     }
 }
 
-fn parse_pem(input: &str) -> Result<(PartialVapidSignatureBuilder, VapidKeyFormat), VapidKeyError> {
-    if let Ok(builder) = VapidSignatureBuilder::from_pem_no_sub(input.as_bytes()) {
-        return Ok((builder, VapidKeyFormat::Pem));
+/// The P-256 key pair of a private scalar, and its uncompressed public key.
+/// Fails on a scalar outside `1..n` (`check_key`).
+fn key_pair(scalar: &BigNumRef) -> Result<(EcKey<Private>, Vec<u8>), ErrorStack> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let mut ctx = BigNumContext::new()?;
+    let mut public = EcPoint::new(&group)?;
+    public.mul_generator2(&group, scalar, &mut ctx)?;
+    let key = EcKey::from_private_components(&group, scalar, &public)?;
+    key.check_key()?;
+    let public_key = public.to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)?;
+    Ok((key, public_key))
+}
+
+fn parse_pem(input: &str) -> Result<(BigNum, VapidKeyFormat), VapidKeyError> {
+    if let Some(scalar) = pem_scalar(input) {
+        return Ok((scalar, VapidKeyFormat::Pem));
     }
-    let canonical = canonical_pem(input).ok_or(VapidKeyError::UnrecognisedPrivateKey)?;
-    VapidSignatureBuilder::from_pem_no_sub(canonical.as_bytes())
-        .map(|builder| (builder, VapidKeyFormat::PemEscaped))
-        .map_err(|_| VapidKeyError::UnrecognisedPrivateKey)
+    canonical_pem(input)
+        .and_then(|canonical| pem_scalar(&canonical))
+        .map(|scalar| (scalar, VapidKeyFormat::PemEscaped))
+        .ok_or(VapidKeyError::UnrecognisedPrivateKey)
+}
+
+/// The private scalar of a SEC1 or PKCS#8 PEM, if it is a P-256 key.
+fn pem_scalar(pem: &str) -> Option<BigNum> {
+    // The callback answers for the passphrase of an encrypted key: with
+    // none, so it is refused. OpenSSL's own default asks on the terminal.
+    let key = PKey::private_key_from_pem_callback(pem.as_bytes(), |_| Ok(0)).ok()?;
+    let key = key.ec_key().ok()?;
+    if key.group().curve_name() != Some(Nid::X9_62_PRIME256V1) {
+        return None;
+    }
+    key.private_key().to_owned().ok()
 }
 
 /// Rebuilds a PEM whose line breaks were lost: the first
@@ -186,18 +226,12 @@ fn canonical_pem(input: &str) -> Option<String> {
     Some(out)
 }
 
-fn parse_raw_base64(input: &str) -> Result<PartialVapidSignatureBuilder, VapidKeyError> {
-    let normalised = normalise_base64(input);
-    // `ES256KeyPair::from_bytes` also takes shorter scalars; a VAPID key is
-    // exactly 32 bytes, so anything else is a wrong value, not a key.
-    let bytes = URL_SAFE_NO_PAD
-        .decode(&normalised)
-        .map_err(|_| VapidKeyError::UnrecognisedPrivateKey)?;
-    if bytes.len() != 32 {
-        return Err(VapidKeyError::UnrecognisedPrivateKey);
-    }
-    VapidSignatureBuilder::from_base64_no_sub(&normalised)
-        .map_err(|_| VapidKeyError::UnrecognisedPrivateKey)
+fn parse_raw_base64(input: &str) -> Result<BigNum, VapidKeyError> {
+    // A VAPID key is exactly 32 bytes; anything else is a wrong value.
+    decode_base64_lenient(input)
+        .filter(|bytes| bytes.len() == 32)
+        .and_then(|bytes| BigNum::from_slice(&bytes).ok())
+        .ok_or(VapidKeyError::UnrecognisedPrivateKey)
 }
 
 /// base64 or base64url, padded or not, to base64url without padding.
@@ -361,6 +395,11 @@ pub(crate) mod tests {
             URL_SAFE_NO_PAD.encode([7_u8; 31]),
             // An all-zero scalar is not a valid P-256 private key.
             URL_SAFE_NO_PAD.encode([0_u8; 32]),
+            // Nor is one above the curve's order.
+            URL_SAFE_NO_PAD.encode([0xff_u8; 32]),
+            // A key on another curve, in both PEM forms.
+            other_curve_pems()[0].clone(),
+            other_curve_pems()[1].clone(),
         ];
         for input in inputs {
             let err = VapidKey::parse(&input).expect_err("garbage must not parse");
@@ -373,15 +412,50 @@ pub(crate) mod tests {
         }
     }
 
-    /// What `send` does with the key for every push: bind it to a
-    /// subscription and sign. Covers each accepted format.
+    /// A P-384 key as SEC1 and PKCS#8 PEM.
+    fn other_curve_pems() -> [String; 2] {
+        let group = EcGroup::from_curve_name(Nid::SECP384R1).unwrap();
+        let key = EcKey::generate(&group).unwrap();
+        let sec1 = key.private_key_to_pem().unwrap();
+        let pkcs8 = PKey::from_ec_key(key)
+            .unwrap()
+            .private_key_to_pem_pkcs8()
+            .unwrap();
+        [sec1, pkcs8].map(|pem| String::from_utf8(pem).unwrap())
+    }
+
+    /// `openssl ecparam -genkey` without `-noout` writes the curve's own
+    /// block before the key's.
+    #[test]
+    fn accepts_a_pem_with_an_ec_parameters_block_first() {
+        // The DER of the prime256v1 OID.
+        let parameters = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        let input = pem("EC PARAMETERS", &parameters) + TEST_SEC1_PEM;
+        assert_parses_as(&input, VapidKeyFormat::Pem);
+    }
+
+    /// An encrypted key is refused at once: no prompt, no hang.
+    #[test]
+    fn an_encrypted_pem_is_refused() {
+        let key = PKey::private_key_from_pem(TEST_SEC1_PEM.as_bytes()).unwrap();
+        let encrypted = key
+            .private_key_to_pem_pkcs8_passphrase(
+                openssl::symm::Cipher::aes_256_cbc(),
+                b"passphrase",
+            )
+            .unwrap();
+        assert_eq!(
+            VapidKey::parse(std::str::from_utf8(&encrypted).unwrap()).unwrap_err(),
+            VapidKeyError::UnrecognisedPrivateKey
+        );
+    }
+
+    /// What `send` does with the key for every push, for each accepted
+    /// format: the signature verifies (with AWS-LC, not the OpenSSL that
+    /// made it) under the public key the subscriptions are bound to.
     #[test]
     fn every_format_builds_a_send_signature() {
-        let subscription = SubscriptionInfo::new(
-            "https://push.example.com/endpoint",
-            crate::send::tests::TEST_P256DH,
-            crate::send::tests::TEST_AUTH,
-        );
+        let endpoint = url::Url::parse("https://push.example.com/endpoint").unwrap();
         for input in [
             TEST_SEC1_PEM.to_string(),
             pkcs8_pem(),
@@ -390,14 +464,17 @@ pub(crate) mod tests {
             URL_SAFE_NO_PAD.encode(scalar()),
         ] {
             let key = VapidKey::parse(&input).unwrap();
-            let mut builder = key.signature_builder(&subscription);
-            builder.add_claim("sub", "mailto:test@example.com");
-            let signature = builder.build().expect("signature builds");
-            // The `k=` the push service checks against the subscription.
-            assert_eq!(signature.auth_k, expected_public_key());
-            assert_eq!(signature.auth_t.matches('.').count(), 2, "a JWT");
-            // The key is reusable: a second signature from the same parse.
-            key.signature_builder(&subscription).build().unwrap();
+            // The key is reusable: two signatures from the same parse.
+            for _ in 0..2 {
+                let authorization = crate::web_push::vapid_authorization(
+                    &key,
+                    &endpoint,
+                    "mailto:test@example.com",
+                    chrono::Utc::now(),
+                )
+                .expect("signature builds");
+                crate::web_push::receiver::verify_vapid(&authorization, &expected_public_key());
+            }
         }
     }
 
