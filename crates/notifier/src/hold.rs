@@ -288,12 +288,11 @@ pub(crate) async fn dispatch(pool: &PgPool, queue: &Queue, job: PushJob) -> anyh
         Gate::Hold => {
             store_hold(pool, &job).await?;
             count("held");
-            tracing::info!(user_id = %job.user_id, "push held for the user's quiet hours");
+            tracing::info!("push held for the user's quiet hours");
         }
         Gate::NotNow => {
             count("not_sent_quiet");
             tracing::debug!(
-                user_id = %job.user_id,
                 "push not sent in the user's quiet hours; its cycle decides it again later"
             );
         }
@@ -571,7 +570,7 @@ pub(crate) async fn run_release_cycle(
         match release {
             Release::Wait => {}
             Release::Drop(reason) => {
-                tracing::info!(user_id = %hold.user_id, target = %hold.target, reason, "held push dropped");
+                tracing::info!(kind = kind_of(&hold.target), reason, "held push dropped");
                 count("dropped_stale");
                 delete_hold(pool, &hold).await?;
             }
@@ -595,7 +594,7 @@ pub(crate) async fn run_release_cycle(
                 if matches!(outcome, EnqueueOutcome::Dropped(_)) {
                     continue; // kept for the next cycle
                 }
-                tracing::info!(user_id = %hold.user_id, target = %hold.target, "held push released");
+                tracing::info!(kind = kind_of(&hold.target), "held push released");
                 count("released");
                 delete_hold(pool, &hold).await?;
             }
@@ -619,8 +618,20 @@ fn delivered_of(hold: &HoldRow) -> Option<Delivered> {
     })
 }
 
+/// A held push's kind (`line` or `train`): its target also names the line or
+/// the subscription.
+fn kind_of(target: &str) -> &str {
+    target.split(':').next().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_holds_log_kind_leaves_out_what_it_is_about() {
+        assert_eq!(kind_of("line:custom-my-secret-k3x9q2ab"), "line");
+        assert_eq!(kind_of("train:42"), "train");
+    }
+
     use super::*;
     use chrono::TimeZone;
 
@@ -1067,6 +1078,88 @@ mod db_tests {
         .execute(pool)
         .await
         .expect("history");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn holding_releasing_and_dropping_log_no_user_or_line() {
+        let pool = connect().await;
+        cleanup(&pool).await;
+        sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1)")
+            .bind(USER)
+            .execute(&pool)
+            .await
+            .expect("user");
+        sqlx::query(
+            "INSERT INTO pinned_lines (user_id, line_id, pinned_at) VALUES ($1, $2, now())",
+        )
+        .bind(USER)
+        .bind(LINE)
+        .execute(&pool)
+        .await
+        .expect("pin");
+        sqlx::query(
+            "INSERT INTO line_notification_state (user_id, line_id, last_notified_severity_rank, \
+                                                  last_notified_at) \
+             VALUES ($1, $2, 0, now() - INTERVAL '1 day')",
+        )
+        .bind(USER)
+        .bind(LINE)
+        .execute(&pool)
+        .await
+        .expect("state");
+        sqlx::query(
+            "INSERT INTO notification_preferences (user_id, snoozed_until) \
+             VALUES ($1, now() + INTERVAL '1 hour')",
+        )
+        .bind(USER)
+        .execute(&pool)
+        .await
+        .expect("snooze");
+        add_history(&pool, common::Severity::SevereDelays).await;
+        let job = || PushJob {
+            user_id: USER.into(),
+            payload: NotificationPayload {
+                title: "t".into(),
+                body: "b".into(),
+                url: "/u".into(),
+                tag: "line".into(),
+                renotify: false,
+            },
+            delivered: Delivered::Line {
+                line_id: LINE.into(),
+                rank: common::severity_rank(common::Severity::SevereDelays),
+            },
+            decided_at: Utc::now(),
+        };
+        let queue = crate::drain_support::test_queue(&pool);
+
+        let (log, guard) = crate::test_log::Log::capture();
+        dispatch(&pool, &queue, job()).await.expect("held");
+        sqlx::query("UPDATE notification_preferences SET snoozed_until = NULL WHERE user_id = $1")
+            .bind(USER)
+            .execute(&pool)
+            .await
+            .expect("wake");
+        run_release_cycle(&pool, &queue, Utc::now(), 15)
+            .await
+            .expect("release");
+        store_hold(&pool, &job()).await.expect("hold again");
+        add_history(&pool, common::Severity::GoodService).await;
+        run_release_cycle(&pool, &queue, Utc::now(), 15)
+            .await
+            .expect("drop");
+        drop(guard);
+
+        let log = log.text();
+        for said in ["push held for", "held push released", "held push dropped"] {
+            assert!(log.contains(said), "{said}: {log}");
+        }
+        for secret in [USER, LINE, "user_id=", "target="] {
+            assert!(!log.contains(secret), "{secret}: {log}");
+        }
+        queue.shutdown(std::time::Duration::from_secs(1)).await;
+        cleanup(&pool).await;
     }
 
     /// Review finding N1: told 0, the line went 0 to severe (held) and back

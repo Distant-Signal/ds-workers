@@ -391,7 +391,7 @@ impl Expirer {
                 let meta = match item {
                     Ok(meta) => meta,
                     Err(err) => {
-                        tracing::error!(error = ?err, table, prefix = %dir, "archive expiry: listing failed; skipping this table this run");
+                        tracing::error!(error = format!("{err:#}"), table, prefix = %dir, "archive expiry: listing failed; skipping this table this run");
                         failed = true;
                         break;
                     }
@@ -495,7 +495,11 @@ impl Expirer {
                         out.delete_errors += 1;
                         metrics::counter!(metric_name("aggregator_archive_expiry_errors_total"), "stage" => "delete")
                             .increment(1);
-                        tracing::error!(error = ?err, key = key.as_ref(), "archive expiry: DELETE failed; retrying next run");
+                        tracing::error!(
+                            error = format!("{err:#}"),
+                            key = key.as_ref(),
+                            "archive expiry: DELETE failed; retrying next run"
+                        );
                         if consecutive_failures >= MAX_CONSECUTIVE_DELETE_FAILURES {
                             tracing::error!(
                                 "archive expiry: too many consecutive DELETE failures; stopping this run"

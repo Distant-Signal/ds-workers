@@ -466,7 +466,10 @@ async fn send_with_retries(
     let body = match serde_json::to_vec(payload) {
         Ok(body) => body,
         Err(err) => {
-            tracing::error!(error = ?err, "failed to serialize notification payload");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "failed to serialize notification payload"
+            );
             return (SendOutcome::TransientFailure, 0);
         }
     };

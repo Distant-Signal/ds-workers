@@ -354,13 +354,32 @@ fn line_rank(line_id: &str, statuses: &[LineStatus]) -> u8 {
     }
 }
 
+/// What a log line says about a line's undecodable status. The full error can
+/// quote a value from the row, so a custom line's is cut to its kind and place.
+fn decode_error(line_id: &str, err: &serde_json::Error) -> String {
+    if line_id.starts_with("custom-") {
+        format!(
+            "{:?} error at line {} column {}",
+            err.classify(),
+            err.line(),
+            err.column()
+        )
+    } else {
+        format!("{err:#}")
+    }
+}
+
 /// The rank of a line's stored `statuses` JSON (`line_rank`), or `None` when
 /// it doesn't decode (logged: a bad row is skipped, as in the poll).
 pub(crate) fn rank_of_statuses_json(line_id: &str, statuses: serde_json::Value) -> Option<u8> {
     match serde_json::from_value::<Vec<LineStatus>>(statuses) {
         Ok(statuses) => Some(line_rank(line_id, &statuses)),
         Err(err) => {
-            tracing::error!(error = ?err, line_id, "skipping an undecodable line status");
+            tracing::error!(
+                error = decode_error(line_id, &err),
+                line_id = crate::log_line_id(line_id),
+                "skipping an undecodable line status"
+            );
             None
         }
     }
@@ -397,9 +416,9 @@ fn line_candidate_from_row(row: LineHistoryRow) -> Option<LineCandidate> {
         Ok(statuses) => statuses,
         Err(err) => {
             tracing::error!(
-                error = ?err,
+                error = decode_error(&row.line_id, &err),
                 line_status_history_id = row.id,
-                line_id = %row.line_id,
+                line_id = crate::log_line_id(&row.line_id),
                 "skipping an undecodable line_status_history.statuses row -- the cursor still \
                  advances past it rather than stalling every notification forever"
             );
@@ -414,9 +433,9 @@ fn line_candidate_from_row(row: LineHistoryRow) -> Option<LineCandidate> {
             Ok(previous_statuses) => Some(line_rank(&row.line_id, &previous_statuses)),
             Err(err) => {
                 tracing::error!(
-                    error = ?err,
+                    error = decode_error(&row.line_id, &err),
                     line_status_history_id = row.id,
-                    line_id = %row.line_id,
+                    line_id = crate::log_line_id(&row.line_id),
                     "skipping a line_status_history row whose PRECEDING row's statuses are \
                      undecodable -- there is no trustworthy previous rank to compare against"
                 );
@@ -621,7 +640,7 @@ pub(crate) async fn poll_line_candidates_with_max_age(
                 stale += 1;
                 tracing::debug!(
                     line_status_history_id = row.id,
-                    line_id = %row.line_id,
+                    line_id = crate::log_line_id(&row.line_id),
                     "skipping a line_status_history row older than LINE_HISTORY_MAX_AGE_SECS"
                 );
             }
@@ -3147,6 +3166,24 @@ pub(crate) async fn upsert_unmatched_notification_state(
     reason = "test code: casts of small known test values; fixtures sit next to their use; scenario tests read top to bottom"
 )]
 mod tests {
+    #[test]
+    fn an_undecodable_status_does_not_log_a_custom_lines_id() {
+        let (log, guard) = crate::test_log::Log::capture();
+        let bad = serde_json::json!("quoted-value");
+        assert_eq!(
+            rank_of_statuses_json("custom-my-secret-k3x9q2ab", bad.clone()),
+            None
+        );
+        assert_eq!(rank_of_statuses_json("victoria", bad), None);
+        drop(guard);
+        let log = log.text();
+        assert!(log.contains("victoria") && log.contains("custom"), "{log}");
+        assert!(!log.contains("secret"), "{log}");
+        // Quoted for the catalogue line's error only.
+        assert_eq!(log.matches("quoted-value").count(), 1, "{log}");
+        assert!(log.contains("Data error at line 0 column 0"), "{log}");
+    }
+
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 

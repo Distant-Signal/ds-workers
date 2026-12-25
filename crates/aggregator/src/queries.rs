@@ -101,21 +101,27 @@ impl LoadedIncident {
 /// one row loses exactly one incident/station/custom line -- visible, loud,
 /// and per-row in the logs -- instead of the entire cycle.
 ///
-/// Returns `None` after logging, so callers can `filter_map` over it.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "callers hand over values they no longer need"
-)]
-fn skip_bad_row<T>(table: &'static str, key: Option<String>, result: Result<T>) -> Option<T> {
+/// Returns `None` after logging, so callers can `filter_map` over it. `log`
+/// says what the warning may show: users' custom lines, and the stations
+/// sampled only for them, are user data and are not named.
+fn skip_bad_row<T>(table: &'static str, log: RowLog, result: Result<T>) -> Option<T> {
+    const SKIPPING: &str =
+        "skipping a malformed row rather than failing the whole aggregation cycle";
     match result {
         Ok(value) => Some(value),
         Err(err) => {
-            tracing::warn!(
-                table,
-                key = key.as_deref().unwrap_or("<unreadable>"),
-                error = ?err,
-                "skipping a malformed row rather than failing the whole aggregation cycle"
-            );
+            match log {
+                RowLog::Key(key) => tracing::warn!(
+                    table,
+                    key = key.as_deref().unwrap_or("<unreadable>"),
+                    error = format!("{err:#}"),
+                    "{SKIPPING}"
+                ),
+                RowLog::NoKey => {
+                    tracing::warn!(table, error = %without_values(&err), "{SKIPPING}");
+                }
+                RowLog::TableOnly => tracing::warn!(table, "{SKIPPING}"),
+            }
             metrics::counter!(ds_runtime::metrics::metric_name(
                 "aggregator_malformed_rows_skipped_total"
             ))
@@ -123,6 +129,25 @@ fn skip_bad_row<T>(table: &'static str, key: Option<String>, result: Result<T>) 
             None
         }
     }
+}
+
+/// A row's decode error without any of its text: the column, if known.
+fn without_values(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::ColumnDecode { index, .. }) => format!("column {index} did not decode"),
+        _ => "the row did not decode".to_string(),
+    }
+}
+
+/// What the warning for a skipped row says about it.
+enum RowLog {
+    /// Its key (`None`: unreadable) and the error.
+    Key(Option<String>),
+    /// The error alone: the key is user data.
+    NoKey,
+    /// The table alone: the key is user data, and the error can quote values
+    /// from the row.
+    TableOnly,
 }
 
 /// Deserializes one `incidents` row. Split out of `load_incidents` so the
@@ -178,7 +203,7 @@ pub(crate) async fn load_incidents(pool: &PgPool) -> Result<Vec<LoadedIncident>>
         .filter_map(|row| {
             skip_bad_row(
                 "incidents",
-                row.try_get("incident_id").ok(),
+                RowLog::Key(row.try_get("incident_id").ok()),
                 incident_from_row(&row),
             )
         })
@@ -200,7 +225,13 @@ fn station_sample_from_row(row: &sqlx::postgres::PgRow) -> Result<(String, Stati
     Ok((crs, sample))
 }
 
-pub(crate) async fn load_station_samples(pool: &PgPool) -> Result<HashMap<String, StationSample>> {
+/// Every `station_samples` row. `catalogue` is the sample stations of the
+/// line catalogue: the only ones a skipped row's warning names, since the
+/// table also holds stations polled for users' custom lines.
+pub(crate) async fn load_station_samples(
+    pool: &PgPool,
+    catalogue: &[String],
+) -> Result<HashMap<String, StationSample>> {
     let rows = sqlx::query("SELECT crs, polled_at, departures FROM station_samples")
         .fetch_all(pool)
         .await?;
@@ -208,11 +239,11 @@ pub(crate) async fn load_station_samples(pool: &PgPool) -> Result<HashMap<String
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            skip_bad_row(
-                "station_samples",
-                row.try_get("crs").ok(),
-                station_sample_from_row(&row),
-            )
+            let log = match row.try_get::<String, _>("crs") {
+                Ok(crs) if catalogue.contains(&crs) => RowLog::Key(Some(crs)),
+                _ => RowLog::TableOnly,
+            };
+            skip_bad_row("station_samples", log, station_sample_from_row(&row))
         })
         .collect())
 }
@@ -278,13 +309,7 @@ pub(crate) async fn load_custom_lines(pool: &PgPool) -> Result<Vec<common::Custo
 
     Ok(rows
         .into_iter()
-        .filter_map(|row| {
-            skip_bad_row(
-                "custom_lines",
-                row.try_get("id").ok(),
-                custom_line_from_row(&row),
-            )
-        })
+        .filter_map(|row| skip_bad_row("custom_lines", RowLog::NoKey, custom_line_from_row(&row)))
         .collect())
 }
 
@@ -345,7 +370,7 @@ pub(crate) async fn load_full_coverage_line_stats(
         .filter_map(|row| {
             skip_bad_row(
                 "full_coverage_line_stats",
-                row.try_get("line_id").ok(),
+                RowLog::Key(row.try_get("line_id").ok()),
                 full_coverage_stats_from_row(&row),
             )
         })
@@ -2757,7 +2782,7 @@ mod tests {
         .await
         .expect("seed fixture rows");
 
-        let loaded = load_station_samples(&pool).await;
+        let loaded = load_station_samples(&pool, &[]).await;
 
         sqlx::query("DELETE FROM station_samples WHERE crs IN ('ZZG', 'ZZB')")
             .execute(&pool)
@@ -2773,6 +2798,86 @@ mod tests {
             !loaded.contains_key("ZZB"),
             "the malformed station sample must be skipped"
         );
+    }
+
+    /// Collects what the subscriber writes.
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL with migrations applied"]
+    async fn a_skipped_row_names_no_custom_line_or_station_of_one() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new()
+            .connect(&url)
+            .await
+            .expect("connect to postgres");
+        // The aggregator's role may not write the fixtures (DS-118).
+        let owner = match std::env::var("MIGRATION_DATABASE_URL") {
+            Ok(owner) if !owner.is_empty() => PgPoolOptions::new()
+                .connect(&owner)
+                .await
+                .expect("connect to MIGRATION_DATABASE_URL"),
+            _ => pool.clone(),
+        };
+        let cleanup = [
+            "DELETE FROM station_samples WHERE crs IN ('ZZC', 'ZZU')",
+            "DELETE FROM custom_lines WHERE id = 'ZZ-BAD-CUSTOM'",
+            "DELETE FROM users WHERE id = 'ZZ-BAD-CUSTOM'",
+        ];
+        let seed = [
+            "INSERT INTO users (id, name) VALUES ('ZZ-BAD-CUSTOM', 'test')",
+            // A NULL station does not decode.
+            "INSERT INTO custom_lines (id, user_id, name, stations) \
+             VALUES ('ZZ-BAD-CUSTOM', 'ZZ-BAD-CUSTOM', 'test', ARRAY['ZZU', NULL])",
+            "INSERT INTO station_samples (crs, polled_at, departures) VALUES \
+                ('ZZC', NOW(), '[{\"service_id\": 42}]'), \
+                ('ZZU', NOW(), '[{\"service_id\": \"x\", \"delay_minutes\": \"ZZQUOTED\"}]')",
+        ];
+        for sql in cleanup.into_iter().chain(seed) {
+            sqlx::query(sql).execute(&owner).await.expect(sql);
+        }
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let catalogue = ["ZZC".to_string()];
+        let samples = load_station_samples(&pool, &catalogue).await;
+        let lines = load_custom_lines(&pool).await;
+        drop(guard);
+        for sql in cleanup {
+            sqlx::query(sql).execute(&owner).await.expect(sql);
+        }
+
+        let samples = samples.expect("bad rows are skipped");
+        assert!(!samples.contains_key("ZZC") && !samples.contains_key("ZZU"));
+        assert!(
+            !lines
+                .expect("bad rows are skipped")
+                .iter()
+                .any(|l| l.id == "ZZ-BAD-CUSTOM")
+        );
+        let logs = String::from_utf8(logs.0.lock().expect("log buffer").clone()).expect("utf-8");
+        assert!(logs.contains("key=\"ZZC\""), "{logs}");
+        assert!(logs.contains("table=\"custom_lines\""), "{logs}");
+        for secret in ["ZZU", "ZZQUOTED", "ZZ-BAD-CUSTOM"] {
+            assert!(!logs.contains(secret), "{secret} logged: {logs}");
+        }
     }
 
     #[tokio::test]

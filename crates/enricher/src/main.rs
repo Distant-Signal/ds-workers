@@ -355,7 +355,11 @@ async fn run() -> anyhow::Result<()> {
                     && let Err(err) =
                         stream::ack(&mut redis, &enricher.group_cursor, &entry_id).await
                 {
-                    tracing::error!(error = ?err, entry_id, "failed to ack stream entry");
+                    tracing::error!(
+                        error = format!("{err:#}"),
+                        entry_id,
+                        "failed to ack stream entry"
+                    );
                 }
             }
             Ok(None) => {}
@@ -373,9 +377,15 @@ async fn run() -> anyhow::Result<()> {
                 // error from becoming a tight CPU-burning retry loop in the
                 // meantime; `read_one` only blocks when it gets far enough to
                 // block at all, which a NOGROUP read never does.
-                tracing::error!(error = ?err, "error reading from incident-text-changed stream; recreating consumer group and backing off");
+                tracing::error!(
+                    error = format!("{err:#}"),
+                    "error reading from incident-text-changed stream; recreating consumer group and backing off"
+                );
                 if let Err(err) = stream::recreate_group(&mut redis, &enricher.group_cursor).await {
-                    tracing::error!(error = ?err, "failed to recreate the consumer group");
+                    tracing::error!(
+                        error = format!("{err:#}"),
+                        "failed to recreate the consumer group"
+                    );
                 }
                 tokio::time::sleep(STREAM_ERROR_BACKOFF).await;
             }
@@ -851,7 +861,7 @@ async fn sweep_loop(enricher: Arc<Enricher>, interval_secs: u64) {
                     tracing::info!(skipped, "sweep skipped incidents already in flight");
                 }
             }
-            Err(err) => tracing::error!(error = ?err, "sweep query failed"),
+            Err(err) => tracing::error!(error = format!("{err:#}"), "sweep query failed"),
         }
     }
 }
@@ -1003,7 +1013,11 @@ async fn preflight(enricher: &Enricher, incident_id: &str, path: latency::Path) 
             return Preflight::Done(true);
         }
         Err(err) => {
-            tracing::error!(error = ?err, incident_id, "failed to fetch incident text");
+            tracing::error!(
+                error = format!("{err:#}"),
+                incident_id,
+                "failed to fetch incident text"
+            );
             return Preflight::Done(false);
         }
     };
@@ -1062,7 +1076,11 @@ async fn preflight(enricher: &Enricher, incident_id: &str, path: latency::Path) 
                 )),
                 Ok(None) => None,
                 Err(err) => {
-                    tracing::warn!(error = ?err, incident_id, "could not fetch the previously extracted text; classifying as unknown");
+                    tracing::warn!(
+                        error = format!("{err:#}"),
+                        incident_id,
+                        "could not fetch the previously extracted text; classifying as unknown"
+                    );
                     None
                 }
             }
@@ -1101,7 +1119,7 @@ async fn preflight(enricher: &Enricher, incident_id: &str, path: latency::Path) 
                 "carry-forward guard rejected (text or extraction moved); falling back to a full extraction"
             ),
             Err(err) => tracing::warn!(
-                error = ?err,
+                error = format!("{err:#}"),
                 incident_id,
                 "carry-forward write failed; falling back to a full extraction"
             ),
@@ -1197,7 +1215,11 @@ async fn process_incident(enricher: &Enricher, incident_id: &str, path: latency:
     let primary = match primary_result {
         Ok(p) => p,
         Err(err) => {
-            tracing::error!(error = ?err, incident_id, "primary extraction failed");
+            tracing::error!(
+                error = format!("{err:#}"),
+                incident_id,
+                "primary extraction failed"
+            );
             record_extraction_failure(enricher, incident_id, text_hash, &err);
             return false;
         }
@@ -1217,7 +1239,11 @@ async fn process_incident(enricher: &Enricher, incident_id: &str, path: latency:
     let resolution_adversarial = match resolution_adversarial_result {
         Ok(v) => v,
         Err(err) => {
-            tracing::error!(error = ?err, incident_id, "adversarial extraction failed");
+            tracing::error!(
+                error = format!("{err:#}"),
+                incident_id,
+                "adversarial extraction failed"
+            );
             record_extraction_failure(enricher, incident_id, text_hash, &err);
             return false;
         }
@@ -1235,7 +1261,11 @@ async fn process_incident(enricher: &Enricher, incident_id: &str, path: latency:
     let severity_adversarial = match severity_adversarial_result {
         Ok(v) => v,
         Err(err) => {
-            tracing::error!(error = ?err, incident_id, "severity adversarial extraction failed");
+            tracing::error!(
+                error = format!("{err:#}"),
+                incident_id,
+                "severity adversarial extraction failed"
+            );
             record_extraction_failure(enricher, incident_id, text_hash, &err);
             return false;
         }
@@ -1381,7 +1411,7 @@ async fn finish_extraction(
         }
         Err(err) => {
             tracing::error!(
-                error = ?err,
+                error = format!("{err:#}"),
                 incident_id,
                 attempts = WRITE_EXTRACTION_ATTEMPTS,
                 "failed to write extraction result"
@@ -1678,7 +1708,11 @@ where
             Ok(value) => return Ok(value),
             Err(err) if attempt >= attempts.max(1) => return Err(err),
             Err(err) => {
-                tracing::warn!(error = ?err, attempt, "write failed; retrying");
+                tracing::warn!(
+                    error = format!("{err:#}"),
+                    attempt,
+                    "write failed; retrying"
+                );
                 tokio::time::sleep(delay).await;
                 delay = delay.saturating_mul(2);
                 attempt += 1;
@@ -1715,7 +1749,10 @@ async fn reclaim_loop(
                     .set(lag as f64);
             }
             Ok(None) => {}
-            Err(err) => tracing::warn!(error = ?err, "failed to sample stream consumer-group lag"),
+            Err(err) => tracing::warn!(
+                error = format!("{err:#}"),
+                "failed to sample stream consumer-group lag"
+            ),
         }
         // Incidents that ended (or stopped being retried) drop out of both,
         // so the gauge goes back to 0 and neither map grows forever.
@@ -1739,11 +1776,18 @@ async fn reclaim_loop(
                     if let Err(err) =
                         stream::ack(&mut redis, &enricher.group_cursor, &entry_id).await
                     {
-                        tracing::error!(error = ?err, entry_id, "failed to ack reclaimed stream entry");
+                        tracing::error!(
+                            error = format!("{err:#}"),
+                            entry_id,
+                            "failed to ack reclaimed stream entry"
+                        );
                     }
                 }
             }
-            Err(err) => tracing::error!(error = ?err, "failed to check for stale pending entries"),
+            Err(err) => tracing::error!(
+                error = format!("{err:#}"),
+                "failed to check for stale pending entries"
+            ),
         }
         // An entry unfinished for longer than any retry waits no longer
         // holds the group's restore target down (`SharedCursor::release_abandoned`).

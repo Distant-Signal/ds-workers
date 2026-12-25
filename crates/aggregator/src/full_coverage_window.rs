@@ -530,7 +530,10 @@ pub(crate) async fn load_full_coverage_windows(
                 }
             }
             Err(err) => {
-                tracing::warn!(error = ?err, "skipping an undecodable full_coverage_line_window_stats row");
+                tracing::warn!(
+                    error = format!("{err:#}"),
+                    "skipping an undecodable full_coverage_line_window_stats row"
+                );
             }
         }
     }

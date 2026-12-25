@@ -118,8 +118,7 @@ pub(crate) async fn recheck_deferred_deescalations(
 ) -> anyhow::Result<()> {
     for due in deferred_deescalations(pool, now, cooldown).await? {
         tracing::info!(
-            user_id = %due.user_id,
-            line_id = %due.line_id,
+            line_id = crate::log_line_id(&due.line_id),
             rank = due.rank,
             "line de-escalation held by the cooldown, sending now"
         );
@@ -278,6 +277,17 @@ mod tests {
                 rank: good,
             }]
         );
+
+        let queue = crate::drain_support::test_queue(&pool);
+        let (log, guard) = crate::test_log::Log::capture();
+        recheck_deferred_deescalations(&pool, &queue, now, Duration::minutes(15))
+            .await
+            .unwrap();
+        drop(guard);
+        let log = log.text();
+        assert!(log.contains("held by the cooldown"), "{log}");
+        assert!(!log.contains(USER) && !log.contains("user_id="), "{log}");
+        queue.shutdown(std::time::Duration::from_secs(1)).await;
 
         // Delivery records the rank it named: never twice for that rank.
         set_state(&pool, i16::from(good), now).await;
