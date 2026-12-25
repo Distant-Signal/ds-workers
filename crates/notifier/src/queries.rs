@@ -767,7 +767,8 @@ async fn subscriber_stop_delays(
 ///   on its pin stops). Materialised, so each leg is judged once however
 ///   often it is read. `ord` is `leg_order`, which is only ordered within
 ///   a journey: a subscription reused across two journeys compares it
-///   arbitrarily (accepted).
+///   arbitrarily (accepted);
+/// * `calls`: see [`picked_call_ctes`].
 ///
 /// A leg is `finished` when
 ///
@@ -785,7 +786,10 @@ async fn subscriber_stop_delays(
 ///    origin.) With neither, the leg is never finished from movements: a
 ///    mid-route leg whose origin departure is unreported stays live (the
 ///    safe direction), and a loop service or a stop called twice is not
-///    finished by an earlier visit. Known limitations: a rider boarding at
+///    finished by an earlier visit. When the leg stores the call picked at
+///    a destination the train calls at twice, a report there counts only
+///    from that call on instead ([`picked_call_ctes`]). Known limitations:
+///    with no call stored, a rider boarding at
 ///    the SECOND visit of a stop the train calls at twice can be finished
 ///    by an arrival between the visits; and with `trains.origin_crs` NULL
 ///    or wrong, or a loop whose destination precedes the pin origin on the
@@ -801,6 +805,7 @@ async fn subscriber_stop_delays(
 ///    (1); it adds the case where the destination comes from the train's
 ///    own route (`trains.destination_crs`).
 fn leg_state_ctes(train: &str) -> String {
+    let (calls, picked, reported) = picked_call_ctes(train);
     format!(
         "ev AS MATERIALIZED ( \
              SELECT UPPER(BTRIM(e.loc_crs)) AS crs, \
@@ -818,6 +823,7 @@ fn leg_state_ctes(train: &str) -> String {
                     UPPER(BTRIM(COALESCE(jl.origin_crs, ts.pin_origin_crs))) AS o, \
                     UPPER(BTRIM(COALESCE(jl.destination_crs, ts.pin_destination_crs))) AS d, \
                     jl.service_date AS sd, jl.final_recorded_at AS rec, \
+                    jl.booked_arrival AS picked_arrival, \
                     CASE WHEN UPPER(BTRIM(COALESCE(jl.origin_crs, ts.pin_origin_crs))) \
                               = UPPER(BTRIM(ts.pin_origin_crs)) \
                          THEN ts.pin_scheduled_departure END AS sched \
@@ -828,14 +834,16 @@ fn leg_state_ctes(train: &str) -> String {
              SELECT ts.id, NULL::bigint, 0, NULL::text, \
                     UPPER(BTRIM(ts.pin_origin_crs)), UPPER(BTRIM(ts.pin_destination_crs)), \
                     (SELECT t.service_date FROM trains t WHERE t.id = ts.trains_id), \
-                    NULL::timestamptz, ts.pin_scheduled_departure \
+                    NULL::timestamptz, NULL::timestamptz, ts.pin_scheduled_departure \
              FROM train_subscriptions ts \
              WHERE ts.trains_id = ({train}) \
                AND NOT EXISTS (SELECT 1 FROM journey_legs jl \
                                WHERE jl.train_subscription_id = ts.id)), \
+         {calls}, \
          unit AS MATERIALIZED ( \
              SELECT r.sub_id, r.leg_id, r.ord, r.leg_dest, \
-                    (COALESCE(r.d IS NOT NULL AND b.lower_bound IS NOT NULL AND EXISTS ( \
+                    (CASE WHEN p.at IS NOT NULL THEN {reported} ELSE \
+                     COALESCE(r.d IS NOT NULL AND b.lower_bound IS NOT NULL AND EXISTS ( \
                          SELECT 1 FROM ev a \
                          WHERE a.crs = r.d \
                            AND (a.last_arr >= b.lower_bound \
@@ -843,15 +851,97 @@ fn leg_state_ctes(train: &str) -> String {
                                     AND r.d <> COALESCE(r.o, '') \
                                     AND r.d IS DISTINCT FROM \
                                         (SELECT UPPER(BTRIM(t.origin_crs)) FROM trains t \
-                                         WHERE t.id = ({train}))))), FALSE) \
+                                         WHERE t.id = ({train}))))), FALSE) END \
                      OR COALESCE(r.rec IS NOT NULL \
                                  AND r.sd < (now() AT TIME ZONE 'Europe/London')::date - 1, \
                                  FALSE)) AS finished \
              FROM raw r \
              CROSS JOIN LATERAL ( \
                  SELECT COALESCE((SELECT d.first_dep FROM ev d WHERE d.crs = r.o), \
-                                 r.sched) AS lower_bound) b)"
+                                 r.sched) AS lower_bound) b \
+             {picked})"
     )
+}
+
+/// How [`leg_state_ctes`] reads a leg that stores the call picked at its
+/// destination (`journey_legs.booked_arrival`, Distant-Signal/distant-signal#501),
+/// as three pieces of SQL:
+///
+/// * the CTE `calls`: the train's published timetable calls (`crs`, `seq`, and
+///   when it is booked `at` each and `leaves` it), read only when one of the
+///   legs stores a call;
+/// * the join `p`: the destination's call that was picked (`at`), and when the
+///   train is booked to leave its call there before that one (`before`). It is
+///   the call within 30 minutes of the stored time and less than half as far
+///   from it as any other. Only calls after the train's first one at the leg's
+///   origin are looked at, when it has one: nobody gets off before they board.
+///   No row when that leaves one call, when no call is clearly the one
+///   (another train's times, a big retiming) or when the timetable is no
+///   longer held: the leg then keeps the rule for one with nothing stored;
+/// * the test that the train has reported at that call or a later one there: a
+///   report belongs to the call its own planned time is nearer to, so an
+///   earlier call's never counts, however late the train is.
+///
+/// This is simpler than ds-api's `booked_call`, which also reads the stored
+/// departure and the calls held when the train was first tracked. Two limits
+/// follow:
+///
+/// * after a retiming, a rider who boards before both calls and picked the
+///   later one can be read as having picked the earlier, when that is now
+///   clearly nearer to the stored time. The leg then ends there, as it does
+///   with nothing stored;
+/// * a report with no planned time never ends a leg when the train calls there
+///   before the picked call, so its pushes go on until a report with one, or
+///   until the outcome recorded for the leg ends it.
+///
+/// Times in the hour that repeats when the clocks go back are read as the
+/// second one, so a call in it may not be found.
+fn picked_call_ctes(train: &str) -> (String, &'static str, String) {
+    let calls = format!(
+        "calls AS MATERIALIZED ( \
+             SELECT x.crs, c.seq, \
+                    (c.service_date + c.day_offset::int + COALESCE(c.booked_arrival, c.booked_departure)) \
+                        AT TIME ZONE 'Europe/London' AS at, \
+                    (c.service_date + c.day_offset::int \
+                         + CASE WHEN c.booked_departure < c.booked_arrival THEN 1 ELSE 0 END \
+                         + COALESCE(c.booked_departure, c.booked_arrival)) \
+                        AT TIME ZONE 'Europe/London' AS leaves \
+             FROM trains t \
+             JOIN schedule_calling_points_full c \
+               ON c.service_date = t.service_date AND c.uid = t.train_uid \
+             JOIN LATERAL ( \
+                 SELECT UPPER(BTRIM(m.crs)) AS crs FROM ( \
+                     SELECT crs, 1 AS priority FROM tiploc_crs WHERE tiploc = UPPER(TRIM(c.tiploc)) \
+                     UNION ALL \
+                     SELECT crs, 2 FROM stanox_crs WHERE tiploc = UPPER(TRIM(c.tiploc))) m \
+                 ORDER BY m.priority LIMIT 1) x ON TRUE \
+             WHERE t.id = ({train}) \
+               AND EXISTS (SELECT 1 FROM raw WHERE raw.picked_arrival IS NOT NULL) \
+               AND COALESCE(c.booked_arrival, c.booked_departure) IS NOT NULL)"
+    );
+    let picked = "CROSS JOIN LATERAL ( \
+                 SELECT COALESCE(MIN(f.seq), -1) AS seq FROM calls f WHERE f.crs = r.o) first_board \
+             LEFT JOIN LATERAL ( \
+                 SELECT c.at, \
+                        (SELECT MAX(e.leaves) FROM calls e WHERE e.crs = r.d AND e.seq < c.seq) AS before \
+                 FROM calls c \
+                 WHERE c.crs = r.d AND c.seq > first_board.seq \
+                   AND ABS(EXTRACT(EPOCH FROM c.at - r.picked_arrival)) <= 1800 \
+                   AND EXISTS (SELECT 1 FROM calls o \
+                               WHERE o.crs = r.d AND o.seq > first_board.seq AND o.seq <> c.seq) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM calls o \
+                       WHERE o.crs = r.d AND o.seq > first_board.seq AND o.seq <> c.seq \
+                         AND ABS(EXTRACT(EPOCH FROM o.at - r.picked_arrival)) \
+                             <= 2 * ABS(EXTRACT(EPOCH FROM c.at - r.picked_arrival)))) p ON TRUE";
+    let reported = format!(
+        "EXISTS ( \
+             SELECT 1 FROM train_movement_events e \
+             WHERE e.trains_id = ({train}) AND e.event_type IN ('ARRIVAL', 'DEPARTURE') \
+               AND UPPER(BTRIM(e.loc_crs)) = r.d AND e.actual_timestamp <= now() \
+               AND (p.before IS NULL OR e.planned_timestamp > p.before + (p.at - p.before) / 2))"
+    );
+    (calls, picked, reported)
 }
 
 /// The subscribers of train `trains_id` still to be told about it: one per
@@ -5910,6 +6000,233 @@ mod tests {
         ] {
             sqlx::query(sql).bind(user_id).execute(pool).await.ok();
         }
+    }
+
+    /// A TRUST movement booked at `planned`, reported a minute ago.
+    async fn planned_event(
+        pool: &PgPool,
+        trains_id: i64,
+        kind: &str,
+        crs: &str,
+        planned: DateTime<Utc>,
+    ) {
+        sqlx::query(
+            "INSERT INTO train_movement_events \
+                (trains_id, dedup_key, msg_type, event_type, loc_crs, planned_timestamp, \
+                 actual_timestamp, raw_body) \
+             VALUES ($1, $2, '0003', $3, $4, $5, now() - interval '1 minute', '{}'::jsonb)",
+        )
+        .bind(trains_id)
+        .bind(format!("test-picked-call-{kind}-{crs}-{planned}"))
+        .bind(kind)
+        .bind(crs)
+        .bind(planned)
+        .execute(pool)
+        .await
+        .expect("seed movement event");
+    }
+
+    /// distant-signal#490: a train that calls at the leg's destination twice,
+    /// ZNA 09:00, ZNB 09:30 to 10:05, ZNA 10:17, ZNB 10:30 (UK time). Whether
+    /// its report at the first ZNB call finishes a ZNA to ZNB leg depends on the
+    /// arrival the leg stores as picked; the second always does.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_ends_a_leg_at_the_call_picked \
+                -- --ignored --test-threads=1`"]
+    async fn candidates_for_trains_id_ends_a_leg_at_the_call_picked() {
+        const UID: &str = "TPICK1";
+        let pool = connect().await;
+        let user = "TEST-LEG-PICKED-USER";
+        let day: chrono::NaiveDate = "2026-09-06".parse().unwrap();
+        // In September UK time is an hour ahead of UTC.
+        let at = |hour: u32, minute: u32| day.and_hms_opt(hour - 1, minute, 0).unwrap().and_utc();
+        let clear = async || {
+            for sql in [
+                "DELETE FROM schedule_calling_points_full WHERE uid = 'TPICK1'",
+                "DELETE FROM tiploc_crs WHERE tiploc IN ('TPICKA', 'TPICKB')",
+            ] {
+                sqlx::query(sql).execute(&pool).await.expect("clear");
+            }
+        };
+        clear().await;
+        for sql in [
+            "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+             VALUES ('TPICKA', 'ZNA', 'Picked A', '00000', 0), \
+                    ('TPICKB', 'ZNB', 'Picked B', '00000', 0)",
+            "INSERT INTO schedule_calling_points_full \
+                (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+             VALUES ('2026-09-06', 'TPICK1', 0, 'TPICKA', 'origin', NULL, '09:00', 0), \
+                    ('2026-09-06', 'TPICK1', 1, 'TPICKB', 'intermediate', '09:30', '10:05', 0), \
+                    ('2026-09-06', 'TPICK1', 2, 'TPICKA', 'intermediate', '10:15', '10:17', 0), \
+                    ('2026-09-06', 'TPICK1', 3, 'TPICKB', 'terminate', '10:30', NULL, 0)",
+        ] {
+            sqlx::query(sql)
+                .execute(&pool)
+                .await
+                .expect("seed timetable");
+        }
+
+        let mut seen = Vec::new();
+        for (case, picked) in [
+            ("the second call", Some(at(10, 30))),
+            ("the second call, since retimed", Some(at(10, 24))),
+            ("the first call", Some(at(9, 30))),
+            ("another train's time", Some(at(15, 0))),
+            ("nothing stored", None),
+        ] {
+            let (trains_id, _) = seed_rider(&pool, UID, user, &[("ZNA", "ZNB")]).await;
+            sqlx::query(
+                "UPDATE journey_legs SET booked_arrival = $2 \
+                 WHERE journey_id IN (SELECT id FROM journeys WHERE user_id = $1)",
+            )
+            .bind(user)
+            .bind(picked)
+            .execute(&pool)
+            .await
+            .expect("store the call picked");
+            set_state(&pool, trains_id, "cancelled", 0).await;
+            planned_event(&pool, trains_id, "DEPARTURE", "ZNA", at(9, 0)).await;
+            planned_event(&pool, trains_id, "ARRIVAL", "ZNB", at(9, 30)).await;
+            // Past halfway between the two arrivals, but still the first call's.
+            planned_event(&pool, trains_id, "DEPARTURE", "ZNB", at(10, 5)).await;
+            planned_event(&pool, trains_id, "DEPARTURE", "ZNA", at(10, 17)).await;
+            let after_first = !candidate_users(&pool, trains_id).await.is_empty();
+            planned_event(&pool, trains_id, "ARRIVAL", "ZNB", at(10, 30)).await;
+            let after_second = !candidate_users(&pool, trains_id).await.is_empty();
+            drop_rider(&pool, trains_id, user).await;
+            seen.push((case, after_first, after_second));
+        }
+        clear().await;
+
+        assert_eq!(
+            seen,
+            [
+                ("the second call", true, false),
+                ("the second call, since retimed", true, false),
+                ("the first call", false, false),
+                ("another train's time", false, false),
+                ("nothing stored", false, false),
+            ],
+            "(the call stored, still pushed after the first call, and after the second)"
+        );
+    }
+
+    /// A train that calls at the leg's destination before the rider boards, and
+    /// again after: ZQD 10:09, ZQA 10:15, ZQD 10:21 (UK time). The call picked
+    /// was the second, at 10:12 before the train was retimed by nine minutes,
+    /// so the stored time is now nearer to the first.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_never_ends_a_leg_before_boarding \
+                -- --ignored --test-threads=1`"]
+    async fn candidates_for_trains_id_never_ends_a_leg_before_boarding() {
+        let pool = connect().await;
+        let user = "TEST-LEG-BEFORE-USER";
+        let at = |time: &str| -> DateTime<Utc> {
+            format!("2026-09-06T{time}:00+01:00").parse().unwrap()
+        };
+        let clear = async || {
+            for sql in [
+                "DELETE FROM schedule_calling_points_full WHERE uid = 'TBEFO1'",
+                "DELETE FROM tiploc_crs WHERE tiploc IN ('TBEFOA', 'TBEFOD')",
+            ] {
+                sqlx::query(sql).execute(&pool).await.expect("clear");
+            }
+        };
+        clear().await;
+        for sql in [
+            "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+             VALUES ('TBEFOA', 'ZQA', 'Before A', '00000', 0), \
+                    ('TBEFOD', 'ZQD', 'Before D', '00000', 0)",
+            "INSERT INTO schedule_calling_points_full \
+                (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+             VALUES ('2026-09-06', 'TBEFO1', 0, 'TBEFOD', 'origin', NULL, '10:09', 0), \
+                    ('2026-09-06', 'TBEFO1', 1, 'TBEFOA', 'intermediate', '10:14', '10:15', 0), \
+                    ('2026-09-06', 'TBEFO1', 2, 'TBEFOD', 'terminate', '10:21', NULL, 0)",
+        ] {
+            sqlx::query(sql)
+                .execute(&pool)
+                .await
+                .expect("seed timetable");
+        }
+        let (trains_id, _) = seed_rider(&pool, "TBEFO1", user, &[("ZQA", "ZQD")]).await;
+        sqlx::query(
+            "UPDATE journey_legs SET booked_arrival = $2 \
+             WHERE journey_id IN (SELECT id FROM journeys WHERE user_id = $1)",
+        )
+        .bind(user)
+        .bind(at("10:12"))
+        .execute(&pool)
+        .await
+        .expect("store the call picked");
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        planned_event(&pool, trains_id, "DEPARTURE", "ZQD", at("10:09")).await;
+        let before_boarding = candidate_users(&pool, trains_id).await;
+        planned_event(&pool, trains_id, "DEPARTURE", "ZQA", at("10:15")).await;
+        let riding = candidate_users(&pool, trains_id).await;
+        planned_event(&pool, trains_id, "ARRIVAL", "ZQD", at("10:21")).await;
+        let arrived = candidate_users(&pool, trains_id).await;
+        drop_rider(&pool, trains_id, user).await;
+        clear().await;
+
+        let mine = vec![user.to_string()];
+        assert_eq!(before_boarding, mine, "the rider has not boarded yet");
+        assert_eq!(riding, mine);
+        assert!(arrived.is_empty(), "the second call finishes the leg");
+    }
+
+    /// A leg on a train that calls at its destination once ends there however
+    /// far the train was retimed since its call was picked.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p notifier \
+                candidates_for_trains_id_ends_a_leg_at_the_only_call \
+                -- --ignored --test-threads=1`"]
+    async fn candidates_for_trains_id_ends_a_leg_at_the_only_call() {
+        let pool = connect().await;
+        let user = "TEST-LEG-ONLY-USER";
+        let picked: DateTime<Utc> = "2026-09-06T08:50:00Z".parse().unwrap();
+        let now_booked: DateTime<Utc> = "2026-09-06T08:30:00Z".parse().unwrap();
+        for sql in [
+            "DELETE FROM schedule_calling_points_full WHERE uid = 'TONLY1'",
+            "INSERT INTO tiploc_crs (tiploc, crs, station_name, stanox, source_sequence) \
+             VALUES ('TONLYA', 'ZOA', 'Only A', '00000', 0), \
+                    ('TONLYB', 'ZOB', 'Only B', '00000', 0) ON CONFLICT (tiploc) DO NOTHING",
+            "INSERT INTO schedule_calling_points_full \
+                (service_date, uid, seq, tiploc, kind, booked_arrival, booked_departure, day_offset) \
+             VALUES ('2026-09-06', 'TONLY1', 0, 'TONLYA', 'origin', NULL, '09:00', 0), \
+                    ('2026-09-06', 'TONLY1', 1, 'TONLYB', 'terminate', '09:30', NULL, 0)",
+        ] {
+            sqlx::query(sql)
+                .execute(&pool)
+                .await
+                .expect("seed timetable");
+        }
+        let (trains_id, _) = seed_rider(&pool, "TONLY1", user, &[("ZOA", "ZOB")]).await;
+        sqlx::query(
+            "UPDATE journey_legs SET booked_arrival = $2 \
+             WHERE journey_id IN (SELECT id FROM journeys WHERE user_id = $1)",
+        )
+        .bind(user)
+        .bind(picked)
+        .execute(&pool)
+        .await
+        .expect("store the call picked");
+        set_state(&pool, trains_id, "cancelled", 0).await;
+        event(&pool, trains_id, "DEPARTURE", "ZOA", 40).await;
+        let riding = candidate_users(&pool, trains_id).await;
+        planned_event(&pool, trains_id, "ARRIVAL", "ZOB", now_booked).await;
+        let arrived = candidate_users(&pool, trains_id).await;
+        drop_rider(&pool, trains_id, user).await;
+        for sql in [
+            "DELETE FROM schedule_calling_points_full WHERE uid = 'TONLY1'",
+            "DELETE FROM tiploc_crs WHERE tiploc IN ('TONLYA', 'TONLYB')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.expect("clear");
+        }
+
+        assert_eq!(riding, vec![user.to_string()]);
+        assert!(arrived.is_empty(), "the arrival finishes the leg");
     }
 
     /// A loop service (WAT -> KNG -> ... -> WAT, one UID) and a rider
