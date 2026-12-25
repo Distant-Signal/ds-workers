@@ -693,7 +693,7 @@ pub(crate) async fn archive_and_prune_trains(
                     match archiver.policy {
                         FailurePolicy::Retain => {
                             tracing::error!(
-                                error = ?err,
+                                error = format!("{err:#}"),
                                 %service_date,
                                 first_id,
                                 "archiving a trains batch failed (export, upload or verification); \
@@ -704,7 +704,7 @@ pub(crate) async fn archive_and_prune_trains(
                         }
                         FailurePolicy::Delete => {
                             tracing::error!(
-                                error = ?err,
+                                error = format!("{err:#}"),
                                 %service_date,
                                 first_id,
                                 "archiving a trains batch failed (export, upload or verification); \

@@ -65,7 +65,7 @@ const SERVICES: [&str; 5] = ["apple", "google", "microsoft", "mozilla", "other"]
 
 /// The `service` label of `endpoint`'s push service: one of a fixed few,
 /// since a user can register any host.
-fn service(endpoint: &str) -> &'static str {
+pub(crate) fn service(endpoint: &str) -> &'static str {
     let host = url::Url::parse(endpoint)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))

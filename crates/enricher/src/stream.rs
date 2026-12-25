@@ -228,7 +228,10 @@ async fn group_last_delivered_id_on<C: ConnectionLike + Send + Sync>(
     ds_runtime::redis_group::group_last_delivered_id(conn, stream, GROUP)
         .await
         .unwrap_or_else(|err| {
-            tracing::warn!(error = ?err, "could not read the consumer group's last-delivered-id");
+            tracing::warn!(
+                error = format!("{err:#}"),
+                "could not read the consumer group's last-delivered-id"
+            );
             None
         })
 }
@@ -447,7 +450,7 @@ async fn read_one_on<C: ConnectionLike + Send + Sync>(
         );
         if let Err(err) = ack_on(conn, stream, cursor, &entry.id).await {
             tracing::error!(
-                error = ?err,
+                error = format!("{err:#}"),
                 entry_id = entry.id,
                 "failed to ack stream entry missing incident_id field"
             );
@@ -555,7 +558,7 @@ async fn claim_stale_on<C: ConnectionLike + Send + Sync>(
                 );
                 if let Err(err) = ack_on(conn, stream, cursor, &entry.id).await {
                     tracing::error!(
-                        error = ?err,
+                        error = format!("{err:#}"),
                         entry_id = entry.id,
                         "failed to ack reclaimed stream entry missing incident_id field"
                     );

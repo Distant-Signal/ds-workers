@@ -130,7 +130,11 @@ pub(crate) async fn summary_for_train(
     match ds_store::trains::cancellation::derive_from_timetable(pool, trains_id).await {
         Ok(cancellation) => cancellation.as_ref().map(CancellationSummary::from),
         Err(err) => {
-            tracing::warn!(trains_id, error = ?err, "could not work out a cancellation for push copy");
+            tracing::warn!(
+                trains_id,
+                error = format!("{err:#}"),
+                "could not work out a cancellation for push copy"
+            );
             None
         }
     }
@@ -201,10 +205,7 @@ pub(crate) async fn run_reason_followup_cycle(
             Some(&copy),
             None,
         );
-        tracing::info!(
-            tracked_train_id = row.tracked_train_id,
-            "cancellation reason follow-up"
-        );
+        tracing::info!("cancellation reason follow-up");
         crate::hold::dispatch(
             pool,
             queue,

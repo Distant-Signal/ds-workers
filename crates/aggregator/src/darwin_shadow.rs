@@ -863,7 +863,7 @@ async fn timed<T>(
         Ok(Ok(Some(_))) => "ok",
         Ok(Ok(None)) => "stale_feed",
         Ok(Err(err)) => {
-            tracing::warn!(error = ?err, "darwin shadow cycle failed");
+            tracing::warn!(error = format!("{err:#}"), "darwin shadow cycle failed");
             "error"
         }
         Err(_) => {

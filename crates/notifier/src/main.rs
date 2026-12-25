@@ -18,6 +18,8 @@ mod send;
 #[cfg(test)]
 mod settings_db_tests;
 mod skip_check;
+#[cfg(test)]
+mod test_log;
 mod vapid_key;
 mod web_push;
 mod webhook;
@@ -295,7 +297,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", LINE_STATUS_CYCLE, result.is_ok());
                 let result = hold::run_release_cycle(
@@ -306,7 +308,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier held-push release failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier held-push release failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", HELD_RELEASE_CYCLE, result.is_ok());
             }
@@ -320,7 +322,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier forward-queue cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier forward-queue cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", FORWARD_QUEUE_CYCLE, result.is_ok());
                 prune_forward_queue(&pool, Utc::now()).await;
@@ -328,14 +330,14 @@ async fn run() -> anyhow::Result<()> {
                 let result =
                     cancel_reason::run_reason_followup_cycle(&pool, &queue, Utc::now()).await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier cancellation-reason cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier cancellation-reason cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", CANCEL_REASON_CYCLE, result.is_ok());
             }
             _ = progress.idle(skip_check_interval.tick()) => {
                 let result = run_skip_check_cycle(&pool, &queue, Utc::now()).await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier skip-check cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier skip-check cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", SKIP_CHECK_CYCLE, result.is_ok());
                 // New delegated grants, then new personal API tokens: both
@@ -345,7 +347,7 @@ async fn run() -> anyhow::Result<()> {
                     Err(err) => Err(err),
                 };
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier grant-notice cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier grant-notice cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", GRANT_NOTICE_CYCLE, result.is_ok());
             }
@@ -359,7 +361,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier template-sweep cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier template-sweep cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", TEMPLATE_SWEEP_CYCLE, result.is_ok());
             }
@@ -372,7 +374,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier journey-breaks cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier journey-breaks cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", JOURNEY_BREAKS_CYCLE, result.is_ok());
             }
@@ -385,7 +387,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier leave-reminder cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier leave-reminder cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", LEAVE_REMINDER_CYCLE, result.is_ok());
             }
@@ -398,7 +400,7 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(err) = &result {
-                    tracing::error!(error = ?err, "notifier predicted-start cycle failed; will retry next interval");
+                    tracing::error!(error = format!("{err:#}"), "notifier predicted-start cycle failed; will retry next interval");
                 }
                 ds_runtime::metrics::record_cycle("notifier", PREDICTED_START_CYCLE, result.is_ok());
             }
@@ -432,7 +434,10 @@ async fn shutdown_signal() {
                 }
             }
             Err(err) => {
-                tracing::warn!(error = ?err, "could not install a SIGTERM handler; Ctrl-C only");
+                tracing::warn!(
+                    error = format!("{err:#}"),
+                    "could not install a SIGTERM handler; Ctrl-C only"
+                );
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
@@ -440,6 +445,16 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// How a log line names a line. A custom line's id is tied to its owner, so it
+/// is not logged.
+fn log_line_id(line_id: &str) -> &str {
+    if line_id.starts_with("custom-") {
+        "custom"
+    } else {
+        line_id
     }
 }
 
@@ -510,7 +525,7 @@ async fn run_cycle(
         // from" is the first question asked when a notification looks wrong.
         tracing::debug!(
             line_status_history_id = candidate.id,
-            line_id = %candidate.line_id,
+            line_id = log_line_id(&candidate.line_id),
             previous_rank = candidate.previous_rank,
             new_rank = candidate.new_rank,
             "line notification candidate"
@@ -605,7 +620,6 @@ async fn notify_train_candidates(
 ) -> anyhow::Result<()> {
     for candidate in candidates {
         tracing::info!(
-            tracked_train_id = candidate.tracked_train_id,
             trains_id = candidate.trains_id,
             previous_rank = candidate.previous_rank,
             new_rank = candidate.new_rank,
@@ -623,7 +637,6 @@ async fn notify_train_candidates(
         else {
             tracing::warn!(
                 trains_id = candidate.trains_id,
-                tracked_train_id = candidate.tracked_train_id,
                 "train_current_state row disappeared before the notification was built; skipping"
             );
             continue;
@@ -640,7 +653,7 @@ async fn notify_train_candidates(
             .await?
         {
             tracing::info!(
-                tracked_train_id = candidate.tracked_train_id,
+                trains_id = candidate.trains_id,
                 "train push deferred to the journey's break notice"
             );
             continue;
@@ -847,7 +860,6 @@ async fn run_predicted_start_cycle(
             .await?;
     for candidate in candidates {
         tracing::info!(
-            tracked_train_id = candidate.tracked_train_id,
             trains_id = candidate.trains_id,
             previous_rank = candidate.previous_rank,
             late_minutes = candidate.late_minutes,
@@ -904,7 +916,7 @@ async fn predicted_start_pushes(
         .await?
         {
             tracing::info!(
-                tracked_train_id = candidate.tracked_train_id,
+                trains_id = candidate.trains_id,
                 "predicted-start push deferred to the journey's break notice"
             );
             continue;
@@ -999,7 +1011,10 @@ async fn prune_forward_queue(pool: &PgPool, now: DateTime<Utc>) {
     if let Err(err) =
         queries::prune_consumed_forward_queue(pool, now, queries::FORWARD_QUEUE_CONSUMED_KEEP).await
     {
-        tracing::warn!(error = ?err, "could not prune notifier_forward_queue's consumed rows");
+        tracing::warn!(
+            error = format!("{err:#}"),
+            "could not prune notifier_forward_queue's consumed rows"
+        );
     }
 }
 
@@ -1014,7 +1029,10 @@ async fn sample_forward_queue(pool: &PgPool, now: DateTime<Utc>) {
     match queries::forward_queue_stats(pool).await {
         Ok(stats) => queries::publish_forward_queue_stats(&stats, now),
         Err(err) => {
-            tracing::warn!(error = ?err, "could not read notifier_forward_queue's size; gauges keep their last value");
+            tracing::warn!(
+                error = format!("{err:#}"),
+                "could not read notifier_forward_queue's size; gauges keep their last value"
+            );
         }
     }
 }
@@ -1419,13 +1437,12 @@ async fn run_template_sweep_cycle(
         // this would otherwise have left behind is rolled back with it,
         // instead of lingering and pushing notifications for a train they
         // never chose. See `queries::auto_commit_leg_to_train`.
-        if let Some(tracking_id) =
-            queries::auto_commit_leg_to_train(pool, leg.journey_leg_id, trains_id, &leg.user_id)
-                .await?
+        if queries::auto_commit_leg_to_train(pool, leg.journey_leg_id, trains_id, &leg.user_id)
+            .await?
+            .is_some()
         {
             tracing::info!(
                 journey_leg_id = leg.journey_leg_id,
-                tracking_id,
                 train_uid,
                 "auto-committed leg to its chosen candidate"
             );
@@ -1555,7 +1572,7 @@ async fn mint_due_occurrences(pool: &PgPool, date: chrono::NaiveDate) -> anyhow:
             }
             Ok(None) => {} // already materialized, skipped, or paused
             Err(err) => {
-                tracing::error!(error = ?err, template_id = template.id, service_date = %date, "failed to materialize template occurrence; will retry next cycle");
+                tracing::error!(error = format!("{err:#}"), template_id = template.id, service_date = %date, "failed to materialize template occurrence; will retry next cycle");
             }
         }
     }
@@ -2987,6 +3004,7 @@ mod sweep_cycle_tests {
         .await
         .expect("seed published schedule row");
 
+        let (log, guard) = test_log::Log::capture();
         sweep_and_drain(
             &pool,
             Utc::now(),
@@ -2994,6 +3012,13 @@ mod sweep_cycle_tests {
         )
         .await
         .expect("first run_template_sweep_cycle must succeed");
+        drop(guard);
+        let log = log.text();
+        assert!(log.contains("auto-committed leg"), "{log}");
+        // With `=`: the captured SQL names these columns too.
+        for field in ["tracking_id=", "subscription_id=", "tracked_train_id="] {
+            assert!(!log.contains(field), "{field}: {log}");
+        }
 
         let journey_id: i64 =
             sqlx::query_scalar("SELECT id FROM journeys WHERE source_template_id = $1")

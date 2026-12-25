@@ -205,7 +205,10 @@ async fn run() -> anyhow::Result<()> {
         .await;
 
         if let Err(err) = &result {
-            tracing::error!(error = ?err, "aggregation cycle failed; will retry next interval");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "aggregation cycle failed; will retry next interval"
+            );
         }
         ds_runtime::metrics::record_cycle("aggregator", AGGREGATE_CYCLE, result.is_ok());
 
@@ -327,7 +330,10 @@ async fn report_trains_snapshot_guard(
     {
         Ok(counts) => counts,
         Err(err) => {
-            tracing::error!(error = ?err, "counting trains held by the journey hold failed");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "counting trains held by the journey hold failed"
+            );
             return;
         }
     };
@@ -380,7 +386,10 @@ async fn report_pinned_train_gaps(
     {
         Ok(gaps) => gaps,
         Err(err) => {
-            tracing::error!(error = ?err, "counting pinned trains missing data failed");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "counting pinned trains missing data failed"
+            );
             return;
         }
     };
@@ -423,7 +432,10 @@ async fn report_bound_legs_without_train(pool: &sqlx::PgPool, trains_snapshot_gu
     {
         Ok(legs) => legs,
         Err(err) => {
-            tracing::error!(error = ?err, "counting bound legs without a train failed");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "counting bound legs without a train failed"
+            );
             return;
         }
     };
@@ -640,16 +652,17 @@ async fn run_cycle(
     .await
     {
         Ok(pruned) if !pruned.is_empty() => tracing::info!(
-            stations = ?pruned,
+            count = pruned.len(),
             "deleted station_samples rows for stations no line samples any more"
         ),
         Ok(_) => {}
         Err(err) => tracing::warn!(
-            error = ?err,
+            error = format!("{err:#}"),
             "failed to prune orphaned station_samples rows; will retry next cycle"
         ),
     }
-    let mut samples = queries::load_station_samples(pool).await?;
+    let mut samples =
+        queries::load_station_samples(pool, &aggregation::sampled_stations(static_lines)).await?;
     // Freshness gate on the LDBWS snapshot BEFORE anything reads it, so both
     // consumers below -- `aggregation::aggregate`'s severity inference and
     // `dedup::dedup_new_sample_stats`'s daily "distinct trains" rollup -- see
@@ -668,7 +681,7 @@ async fn run_cycle(
     let station_names = queries::load_station_names(pool)
         .await
         .unwrap_or_else(|err| {
-            tracing::warn!(error = ?err, "failed to load station names; \"no trains between\" incidents are not resolved this cycle");
+            tracing::warn!(error = format!("{err:#}"), "failed to load station names; \"no trains between\" incidents are not resolved this cycle");
             no_trains::StationGazetteer::default()
         });
     let mut reports = aggregation::aggregate(
@@ -707,7 +720,7 @@ async fn run_cycle(
     let full_coverage = queries::load_full_coverage_line_stats(pool, full_coverage_today)
         .await
         .unwrap_or_else(|err| {
-            tracing::error!(error = ?err, "failed to load full_coverage_line_stats; treating every enabled line as Pending this cycle");
+            tracing::error!(error = format!("{err:#}"), "failed to load full_coverage_line_stats; treating every enabled line as Pending this cycle");
             HashMap::new()
         });
     // Windowed full coverage (off by default). In `enforce`, the lines it
@@ -744,7 +757,10 @@ async fn run_cycle(
         let windows = full_coverage_window::load_full_coverage_windows(pool, now)
             .await
             .unwrap_or_else(|err| {
-                tracing::error!(error = ?err, "failed to load full-coverage windows; no window verdicts this cycle");
+                tracing::error!(
+                    error = format!("{err:#}"),
+                    "failed to load full-coverage windows; no window verdicts this cycle"
+                );
                 HashMap::new()
             });
         let records = full_coverage_window::apply_windows(
@@ -757,7 +773,10 @@ async fn run_cycle(
             now,
         );
         if let Err(err) = full_coverage_window::write_verdicts(pool, &records).await {
-            tracing::error!(error = ?err, "failed to record full-coverage window verdicts; will retry next cycle");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "failed to record full-coverage window verdicts; will retry next cycle"
+            );
         }
     }
 
@@ -1372,7 +1391,7 @@ async fn retention_step(
         Ok(n) => n,
         Err(err) => {
             tracing::error!(
-                error = ?err,
+                error = format!("{err:#}"),
                 task,
                 "retention step failed; the other steps still run, and this one retries next interval"
             );

@@ -712,7 +712,10 @@ pub(crate) async fn sweep_with_batches(
     let in_batch = match in_flight_items(&enricher.pool).await {
         Ok(items) => items,
         Err(err) => {
-            tracing::error!(error = ?err, "could not read in-flight batches; skipping this sweep");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "could not read in-flight batches; skipping this sweep"
+            );
             return Vec::new();
         }
     };
@@ -752,7 +755,11 @@ pub(crate) async fn sweep_with_batches(
     }
     for chunk in prepared.chunks(settings.max_items) {
         if let Err(err) = submit_primary(enricher, chunk).await {
-            tracing::error!(error = ?err, count = chunk.len(), "could not submit a primary batch; the next sweep retries");
+            tracing::error!(
+                error = format!("{err:#}"),
+                count = chunk.len(),
+                "could not submit a primary batch; the next sweep retries"
+            );
         }
     }
     drop(prepared);
@@ -845,11 +852,18 @@ pub(crate) async fn poll_once(enricher: &Enricher, max_items: usize) {
             for row in &rows {
                 if let Err(err) = poll_batch(enricher, max_items, row).await {
                     record_batch_event(enricher.llm.provider_label(), row.stage, "poll_failed");
-                    tracing::warn!(error = ?err, batch_id = row.batch_id, "polling a batch failed; retrying next tick");
+                    tracing::warn!(
+                        error = format!("{err:#}"),
+                        batch_id = row.batch_id,
+                        "polling a batch failed; retrying next tick"
+                    );
                 }
             }
         }
-        Err(err) => tracing::error!(error = ?err, "could not read in-flight batches"),
+        Err(err) => tracing::error!(
+            error = format!("{err:#}"),
+            "could not read in-flight batches"
+        ),
     }
 }
 

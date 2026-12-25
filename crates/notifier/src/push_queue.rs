@@ -515,7 +515,11 @@ impl PushBackend for PgBackend {
         )
         .await
         {
-            tracing::warn!(error = ?err, webhook_id = destination.id, "could not record a webhook result");
+            tracing::warn!(
+                error = format!("{err:#}"),
+                webhook_id = destination.id,
+                "could not record a webhook result"
+            );
         }
         outcome
     }
@@ -1082,7 +1086,7 @@ async fn worker<B: PushBackend>(shared: Arc<Shared<B>>) {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| {
-                tracing::error!(user_id = %job.user_id, "push job panicked");
+                tracing::error!("push job panicked");
                 JobResult::Error
             });
         metrics::counter!(metric("notifier_push_job_total"), "result" => result.label())
@@ -1160,7 +1164,10 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
     let subscriptions = match backend.subscriptions(user_id).await {
         Ok(subscriptions) => subscriptions,
         Err(err) => {
-            tracing::error!(error = ?err, user_id, "failed to load push subscriptions");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "failed to load push subscriptions"
+            );
             return JobResult::Error;
         }
     };
@@ -1175,14 +1182,17 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
     let destinations = match (&webhook_event, backend.webhooks(user_id).await) {
         (Some(_), Ok(destinations)) => destinations,
         (Some(_), Err(err)) => {
-            tracing::warn!(error = ?err, user_id, "failed to load webhook destinations");
+            tracing::warn!(
+                error = format!("{err:#}"),
+                "failed to load webhook destinations"
+            );
             Vec::new()
         }
         (None, _) => Vec::new(),
     };
     let webhooks_delivered = match &webhook_event {
         Some(event) if !destinations.is_empty() => {
-            send_webhooks(backend, &destinations, event, user_id).await
+            send_webhooks(backend, &destinations, event).await
         }
         _ => false,
     };
@@ -1243,8 +1253,6 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                 SendOutcome::Unauthorized => {
                     push_service::count_refused_unpruned(&subscription.endpoint);
                     tracing::warn!(
-                        user_id,
-                        subscription_id = subscription.id,
                         "push service answered 401 and has accepted no push for another \
                          subscription to vouch for deleting this one; keeping it"
                     );
@@ -1264,8 +1272,7 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                         prune(backend, subscription, "timeouts").await;
                     } else {
                         tracing::warn!(
-                            user_id,
-                            subscription_id = subscription.id,
+                            service = push_service::service(&subscription.endpoint),
                             strikes,
                             "push send timed out"
                         );
@@ -1277,8 +1284,7 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
                 // resent with the same tag and Topic (`SendOutcome::Unknown`).
                 SendOutcome::Unknown | SendOutcome::TransientFailure => {
                     tracing::warn!(
-                        user_id,
-                        subscription_id = subscription.id,
+                        service = push_service::service(&subscription.endpoint),
                         outcome = label,
                         "push send not delivered"
                     );
@@ -1299,8 +1305,7 @@ async fn run_job_inner<B: PushBackend>(shared: &Shared<B>, job: &PushJob) -> Job
             Ok(()) => return result,
             Err(err) => {
                 tracing::error!(
-                    error = ?err,
-                    user_id,
+                    error = format!("{err:#}"),
                     attempt,
                     "failed to record a delivered notification"
                 );
@@ -1319,7 +1324,6 @@ async fn send_webhooks<B: PushBackend>(
     backend: &B,
     destinations: &[WebhookDestination],
     event: &WebhookEvent,
-    user_id: &str,
 ) -> bool {
     let outcomes = futures_util::future::join_all(destinations.iter().map(|destination| async {
         tokio::time::timeout(
@@ -1338,11 +1342,7 @@ async fn send_webhooks<B: PushBackend>(
                 "delivered"
             }
             WebhookOutcome::Failed(_) => {
-                tracing::warn!(
-                    user_id,
-                    webhook_id = destination.id,
-                    "webhook not delivered"
-                );
+                tracing::warn!(webhook_id = destination.id, "webhook not delivered");
                 "failed"
             }
         };
@@ -1356,8 +1356,7 @@ async fn send_webhooks<B: PushBackend>(
 async fn mark_pushed<B: PushBackend>(backend: &B, subscription_id: i64) {
     if let Err(err) = backend.mark_pushed(subscription_id).await {
         tracing::warn!(
-            error = ?err,
-            subscription_id,
+            error = format!("{err:#}"),
             "could not stamp the subscription's last push"
         );
     }
@@ -1370,15 +1369,14 @@ async fn prune<B: PushBackend>(
 ) {
     match backend.delete_subscription(subscription.id).await {
         Ok(()) => {
-            tracing::info!(
-                subscription_id = subscription.id,
-                reason,
-                "pruned push subscription"
-            );
+            tracing::info!(reason, "pruned push subscription");
             push_service::count_pruned(&subscription.endpoint, reason);
         }
         Err(err) => {
-            tracing::error!(error = ?err, subscription_id = subscription.id, "failed to prune push subscription");
+            tracing::error!(
+                error = format!("{err:#}"),
+                "failed to prune push subscription"
+            );
         }
     }
 }
@@ -1414,6 +1412,8 @@ mod tests {
         webhooks: Mutex<HashMap<String, Vec<WebhookDestination>>>,
         webhook_sent: Mutex<Vec<(i64, &'static str)>>,
         failing_webhooks: Mutex<Vec<i64>>,
+        /// What the next deletion fails with.
+        delete_error: Mutex<Option<anyhow::Error>>,
     }
 
     impl FakeBackend {
@@ -1430,6 +1430,7 @@ mod tests {
                 webhooks: Mutex::new(HashMap::new()),
                 webhook_sent: Mutex::new(Vec::new()),
                 failing_webhooks: Mutex::new(Vec::new()),
+                delete_error: Mutex::new(None),
             }
         }
 
@@ -1513,7 +1514,7 @@ mod tests {
             for subs in lock(&self.subscriptions).values_mut() {
                 subs.retain(|s| s.id != id);
             }
-            std::future::ready(Ok(()))
+            std::future::ready(lock(&self.delete_error).take().map_or(Ok(()), Err))
         }
 
         fn webhooks(
@@ -2449,6 +2450,78 @@ mod tests {
         let deleted = lock(&queue.shared.backend.deleted).clone();
         queue.shutdown(Duration::from_secs(1)).await;
         deleted
+    }
+
+    #[tokio::test]
+    async fn failed_sends_log_no_user_or_subscription_id() {
+        let mut backend =
+            FakeBackend::new(Duration::from_secs(1)).with_webhook("secret-user", 7, true);
+        for (id, outcome) in [
+            (31, SendOutcome::TransientFailure),
+            (32, SendOutcome::Unauthorized),
+            (33, SendOutcome::TimedOut),
+            (34, SendOutcome::Expired),
+        ] {
+            backend = backend.with_subscription("secret-user", id, "script://");
+            lock(&backend.scripted).insert(id, VecDeque::from([outcome]));
+        }
+        let (log, guard) = crate::test_log::Log::capture();
+        let queue = PushQueue::start(backend, config());
+        queue.enqueue(line_job("secret-user", "L", 2));
+        queue.wait_idle().await;
+        queue.shutdown(Duration::from_secs(1)).await;
+        drop(guard);
+        let log = log.text();
+        for said in [
+            "push send not delivered",
+            "answered 401",
+            "push send timed out",
+            "pruned push subscription",
+            "webhook not delivered",
+        ] {
+            assert!(log.contains(said), "{said}: {log}");
+        }
+        assert!(!log.contains("secret-user"), "{log}");
+        assert!(!log.contains("subscription_id"), "{log}");
+        assert!(log.contains("service=\"other\""), "{log}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn a_constraint_failures_detail_is_not_logged() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let id = "TEST-LOG-DETAIL-USER";
+        let insert = "INSERT INTO users (id) VALUES ($1), ($1)";
+        let err = sqlx::query(insert)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect_err("a duplicate key");
+        // The database's detail quotes the key, and Debug shows it.
+        assert!(format!("{err:?}").contains(id), "{err:?}");
+
+        let backend =
+            FakeBackend::new(Duration::from_secs(1)).with_subscription("u", 1, "script://");
+        lock(&backend.scripted).insert(1, VecDeque::from([SendOutcome::Expired]));
+        *lock(&backend.delete_error) =
+            Some(anyhow::Error::new(err).context("deleting the subscription"));
+        let (log, guard) = crate::test_log::Log::capture();
+        let queue = PushQueue::start(backend, config());
+        queue.enqueue(line_job("u", "L", 2));
+        queue.wait_idle().await;
+        queue.shutdown(Duration::from_secs(1)).await;
+        drop(guard);
+        let log = log.text();
+        for said in [
+            "failed to prune push subscription",
+            "deleting the subscription",
+            "duplicate key value",
+            "users_pkey",
+        ] {
+            assert!(log.contains(said), "{said}: {log}");
+        }
+        assert!(!log.contains(id), "{log}");
     }
 
     /// Every push refused with a 401, as when our signing is at fault:
