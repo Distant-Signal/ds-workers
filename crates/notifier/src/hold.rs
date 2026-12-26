@@ -1144,8 +1144,10 @@ mod db_tests {
         run_release_cycle(&pool, &queue, Utc::now(), 15)
             .await
             .expect("release");
+        // The queue records what the user was told in the background. Wait for
+        // it: the line is still severe, so the next hold is old news.
+        queue.wait_idle().await;
         store_hold(&pool, &job()).await.expect("hold again");
-        add_history(&pool, common::Severity::GoodService).await;
         run_release_cycle(&pool, &queue, Utc::now(), 15)
             .await
             .expect("drop");
