@@ -1172,84 +1172,98 @@ async fn run_skip_check_cycle(
     let today = common::zone::london_date(now);
     let legs = queries::list_committed_legs_for_today(pool, today).await?;
 
+    // A leg that keeps failing must not cost the legs after it their pushes.
+    let mut failures = LegFailures::new("skipped-stop check");
     for leg in &legs {
-        let is_skipped = skip_check::leg_is_skipped(pool, leg).await?;
-        let was_skipped = queries::skip_notification_state(pool, &leg.user_id, leg.journey_leg_id)
-            .await?
-            .unwrap_or(false);
+        check_skipped_stop(pool, queue, leg, now)
+            .await
+            .or_else(|err| failures.next_leg(err, "skipped stop", leg.journey_leg_id))?;
+    }
+    failures.finish()
+}
 
-        // Mirrors notify_train_candidates's own tracing::info! on its
-        // candidates -- also the only production (non-test) read of
-        // CommittedLeg::trains_id, which leg_is_skipped itself never needs
-        // (it matches purely by CRS code, not by the shared physical-train
-        // id), so this line is what keeps that field genuinely wired up
-        // rather than dead outside of queries.rs's own tests.
-        tracing::debug!(
-            journey_leg_id = leg.journey_leg_id,
-            trains_id = leg.trains_id,
-            is_skipped,
-            was_skipped,
-            "skip-check leg evaluated"
-        );
+/// [`run_skip_check_cycle`] for one leg: tells its owner when a stop at
+/// either end of it is newly skipped.
+async fn check_skipped_stop(
+    pool: &PgPool,
+    queue: &Queue,
+    leg: &queries::CommittedLeg,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let is_skipped = skip_check::leg_is_skipped(pool, leg).await?;
+    let was_skipped = queries::skip_notification_state(pool, &leg.user_id, leg.journey_leg_id)
+        .await?
+        .unwrap_or(false);
 
-        if decision::decide_skip_notification(was_skipped, is_skipped)
-            != decision::NotifyDecision::NotifyNow
-        {
-            continue;
-        }
-        // One push per user per train (mid-journey changes spec §6.3): a
-        // break the train triggered that already says it no longer stops
-        // where planned is this push (review finding N3,
-        // `break_notices::skipped_stop_break`).
-        if break_notices::enabled() {
-            let state =
-                break_notices::train_break_state(pool, &leg.user_id, leg.tracked_train_id, now)
-                    .await?;
-            let deferral = break_notices::skipped_stop_break(&state);
-            if deferral != break_notices::SkippedStopBreak::None {
-                if deferral == break_notices::SkippedStopBreak::Told {
-                    queries::upsert_skip_notification_state(
-                        pool,
-                        &leg.user_id,
-                        leg.journey_leg_id,
-                        true,
-                        now,
-                    )
-                    .await?;
-                }
-                tracing::info!(
-                    journey_leg_id = leg.journey_leg_id,
-                    "skipped-stop push deferred to the journey's break notice"
-                );
-                continue;
+    // Mirrors notify_train_candidates's own tracing::info! on its
+    // candidates -- also the only production (non-test) read of
+    // CommittedLeg::trains_id, which leg_is_skipped itself never needs
+    // (it matches purely by CRS code, not by the shared physical-train
+    // id), so this line is what keeps that field genuinely wired up
+    // rather than dead outside of queries.rs's own tests.
+    tracing::debug!(
+        journey_leg_id = leg.journey_leg_id,
+        trains_id = leg.trains_id,
+        is_skipped,
+        was_skipped,
+        "skip-check leg evaluated"
+    );
+
+    if decision::decide_skip_notification(was_skipped, is_skipped)
+        != decision::NotifyDecision::NotifyNow
+    {
+        return Ok(());
+    }
+    // One push per user per train (mid-journey changes spec §6.3): a
+    // break the train triggered that already says it no longer stops
+    // where planned is this push (review finding N3,
+    // `break_notices::skipped_stop_break`).
+    if break_notices::enabled() {
+        let state =
+            break_notices::train_break_state(pool, &leg.user_id, leg.tracked_train_id, now).await?;
+        let deferral = break_notices::skipped_stop_break(&state);
+        if deferral != break_notices::SkippedStopBreak::None {
+            if deferral == break_notices::SkippedStopBreak::Told {
+                queries::upsert_skip_notification_state(
+                    pool,
+                    &leg.user_id,
+                    leg.journey_leg_id,
+                    true,
+                    now,
+                )
+                .await?;
             }
+            tracing::info!(
+                journey_leg_id = leg.journey_leg_id,
+                "skipped-stop push deferred to the journey's break notice"
+            );
+            return Ok(());
         }
-
-        let payload = NotificationPayload {
-            title: "A stop on your journey is being skipped".to_string(),
-            body: format!(
-                "Your service between {} and {} is no longer calling at one of those stops today.",
-                push_station(&leg.origin_crs, leg.origin_name.as_deref()),
-                push_station(&leg.destination_crs, leg.destination_name.as_deref())
-            ),
-            url: format!("/journeys/{}", leg.journey_public_id),
-            tag: push_ids::leg_skip_tag(&leg.journey_leg_public_id),
-            renotify: false,
-        };
-
-        enqueue_push(
-            pool,
-            queue,
-            &leg.user_id,
-            payload,
-            Delivered::SkippedStop {
-                journey_leg_id: leg.journey_leg_id,
-            },
-            now,
-        )
-        .await?;
     }
 
+    let payload = NotificationPayload {
+        title: "A stop on your journey is being skipped".to_string(),
+        body: format!(
+            "Your service between {} and {} is no longer calling at one of those stops today.",
+            push_station(&leg.origin_crs, leg.origin_name.as_deref()),
+            push_station(&leg.destination_crs, leg.destination_name.as_deref())
+        ),
+        url: format!("/journeys/{}", leg.journey_public_id),
+        tag: push_ids::leg_skip_tag(&leg.journey_leg_public_id),
+        renotify: false,
+    };
+
+    enqueue_push(
+        pool,
+        queue,
+        &leg.user_id,
+        payload,
+        Delivered::SkippedStop {
+            journey_leg_id: leg.journey_leg_id,
+        },
+        now,
+    )
+    .await?;
     Ok(())
 }
 
@@ -4612,6 +4626,111 @@ mod sweep_cycle_tests {
             .await
             .ok();
         cleanup_user(&pool, user_id).await;
+    }
+
+    /// DS-1221: a leg whose station board can't be read fails every run. The
+    /// legs around it are still checked, and the run counts as failed.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn a_leg_that_always_fails_blocks_no_other_skipped_stop_push() {
+        const USER: &str = "TEST-SKIP-FAILING-USER";
+        const DEPARTURES: &str = r#"[{"service_id": "test-skip-failing", "operator": "GW",
+            "destination_crs": "PAD", "scheduled": "12:30", "estimated": "On time",
+            "is_cancelled": false, "delay_minutes": 0, "skipped_stations": ["WOK"]}]"#;
+        let pool = connect().await;
+        let date: chrono::NaiveDate = "2026-07-17".parse().unwrap();
+        let now = london_now(date, 12, 0);
+        cleanup_user(&pool, USER).await;
+        seed_user(&pool, USER).await;
+        for (crs, departures) in [("ZQF", r#"[{"service_id": 1}]"#), ("ZQG", DEPARTURES)] {
+            sqlx::query(
+                "INSERT INTO station_samples (crs, polled_at, departures) \
+                 VALUES ($1, NOW(), $2::jsonb) \
+                 ON CONFLICT (crs) DO UPDATE SET departures = EXCLUDED.departures",
+            )
+            .bind(crs)
+            .bind(serde_json::from_str::<serde_json::Value>(departures).expect("valid JSON"))
+            .execute(&pool)
+            .await
+            .expect("seed a station board");
+        }
+        // The good leg is in the middle, so one that fails comes first
+        // whichever way they are listed.
+        let mut legs = Vec::new();
+        let mut trains = Vec::new();
+        for (n, origin) in ["ZQF", "ZQG", "ZQF"].into_iter().enumerate() {
+            let trains_id: i64 = sqlx::query_scalar(
+                "INSERT INTO trains (train_uid, service_date, origin_crs) \
+                 VALUES ($1, $2, $3) RETURNING id",
+            )
+            .bind(format!("TEST-SKIP-FAILING-{n}"))
+            .bind(date)
+            .bind(origin)
+            .fetch_one(&pool)
+            .await
+            .expect("seed a train");
+            trains.push(trains_id);
+            let subscription_id: i64 = sqlx::query_scalar(
+                "INSERT INTO train_subscriptions \
+                    (user_id, service_date, pin_origin_crs, pin_destination_crs, \
+                     pin_scheduled_departure, trains_id, resolution_status) \
+                 VALUES ($1, $2, $3, 'PAD', $4, $5, 'resolved') RETURNING id",
+            )
+            .bind(USER)
+            .bind(date)
+            .bind(origin)
+            .bind(now)
+            .bind(trains_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seed a tracked train");
+            let journey_id: i64 = sqlx::query_scalar(
+                "INSERT INTO journeys (user_id, custom_name) VALUES ($1, NULL) RETURNING id",
+            )
+            .bind(USER)
+            .fetch_one(&pool)
+            .await
+            .expect("seed a journey");
+            let leg_id: i64 = sqlx::query_scalar(
+                "INSERT INTO journey_legs \
+                    (journey_id, leg_order, origin_crs, destination_crs, service_date, \
+                     train_subscription_id, match_mode) \
+                 VALUES ($1, 1, $2, 'WOK', $3, $4, 'manual') RETURNING id",
+            )
+            .bind(journey_id)
+            .bind(origin)
+            .bind(date)
+            .bind(subscription_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seed a leg");
+            legs.push(leg_id);
+        }
+
+        let err = skip_check_and_drain(&pool, now)
+            .await
+            .expect_err("two legs failed");
+        assert!(err.to_string().starts_with("2 failed"), "{err:#}");
+        let told: Vec<i64> = sqlx::query_scalar(
+            "SELECT journey_leg_id FROM journey_leg_notification_state \
+             WHERE user_id = $1 AND last_notified_skipped",
+        )
+        .bind(USER)
+        .fetch_all(&pool)
+        .await
+        .expect("read who was told");
+        assert_eq!(told, [legs[1]]);
+
+        cleanup_user(&pool, USER).await;
+        sqlx::query("DELETE FROM trains WHERE id = ANY($1)")
+            .bind(&trains)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM station_samples WHERE crs IN ('ZQF', 'ZQG')")
+            .execute(&pool)
+            .await
+            .ok();
     }
 }
 
