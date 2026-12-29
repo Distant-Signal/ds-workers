@@ -21,9 +21,9 @@ use crate::queries::{self, CommittedLeg};
 /// skipped," matching `station_skip::leg_skip_status_from_samples`'s own best-effort
 /// posture on the API side. A real DB connectivity failure still
 /// propagates via `?`, same as every other query in this crate -- the
-/// caller (`run_skip_check_cycle`) lets that fail the whole cycle, retried
-/// next interval, same as `run_cycle`/`run_forward_queue_cycle` already do
-/// for their own DB errors.
+/// caller (`run_skip_check_cycle`) goes on to the next leg, or ends the run
+/// when the database itself failed (`leg_failures`), and either way counts
+/// the cycle as failed.
 pub(crate) async fn leg_is_skipped(pool: &PgPool, leg: &CommittedLeg) -> anyhow::Result<bool> {
     let match_target = leg
         .pin_destination_crs
