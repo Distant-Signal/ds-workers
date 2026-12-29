@@ -1,5 +1,8 @@
 # Backfilling `incidents.extracted_category`
 
+This maps old spellings onto the fixed set. To reread the cause itself from
+the stored texts, see [enricher-causes.md](enricher-causes.md).
+
 Since 01fca3e9 (14 Oct 2026, merged in 01fca3e9) the enricher stores
 `incidents.extracted_category` as one of a fixed set of 22 values
 (`crates/enricher/src/category.rs`; anything unrecognised becomes `other`).

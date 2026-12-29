@@ -91,6 +91,9 @@ fails it is shown as no scope, and is never rewritten in the database.
 
 **enricher.** Sends changed incident text to an LLM (Anthropic or OpenAI,
 keyless auth, batch mode; `docs/enricher-*.md`) and stores the result.
+The cause of an incident is the exception: it is read from the operators'
+stock phrases (`crates/enricher/src/cause.rs`), never from the model
+(`docs/enricher-causes.md`).
 
 **notifier.** Polls `line_status_history` and train movements by watermark
 and sends Web Push. Rules in `crates/notifier/src/decision.rs`: ranks via
