@@ -634,7 +634,10 @@ pub(crate) struct SummaryRow {
 
 /// Today's regular journeys (with a leave-by, a leg dated `today`, still
 /// to leave) of every user with the morning summary on and none sent for
-/// `today`, in departure order. Each is named by where the journey ends.
+/// `today`, in departure order. Each is named by where the journey ends: the
+/// station alone when the last leg is a walk between two codes of one
+/// station, saved as "St Pancras (SPL)" to "St Pancras (STP)" (ds-api's
+/// `journey_end_place_sql`).
 async fn summary_rows(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -651,7 +654,12 @@ async fn summary_rows(
          JOIN LATERAL ({leave_by}) lb ON TRUE \
          LEFT JOIN LATERAL ( \
              SELECT COALESCE(jl.destination_crs, ts.pin_destination_crs) AS destination_crs, \
-                    jl.destination_place \
+                    CASE WHEN jl.origin_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
+                           AND jl.destination_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
+                           AND jl.origin_place <> jl.destination_place \
+                           AND left(jl.origin_place, -6) = left(jl.destination_place, -6) \
+                         THEN left(jl.destination_place, -6) \
+                         ELSE jl.destination_place END AS destination_place \
              FROM journey_legs jl \
              LEFT JOIN train_subscriptions ts ON ts.id = jl.train_subscription_id \
              WHERE jl.journey_id = j.id ORDER BY jl.leg_order DESC LIMIT 1 \
@@ -1505,6 +1513,28 @@ mod tests {
         assert_eq!(rows.len(), 1, "the one regular journey");
         assert_eq!(rows[0].leave_by_at, at(8, 22));
         assert!(summary_due(rows[0].leave_by_at, now));
+        assert_eq!(rows[0].destination_name.as_deref(), Some("Station"));
+
+        // A walk between two codes of one station, saved with a code after
+        // each name, is named by the station alone (DS-1267); a place that
+        // only ends like one is whole.
+        for (from, to, named) in [
+            ("Anytown (ZXK)", "Anytown (ZXL)", "Anytown"),
+            ("Home", "Depot (ABC)", "Depot (ABC)"),
+        ] {
+            sqlx::query(
+                "UPDATE journey_legs SET origin_place = $2, destination_place = $3 \
+                 WHERE journey_id IN (SELECT id FROM journeys WHERE user_id = $1)",
+            )
+            .bind(USER)
+            .bind(from)
+            .bind(to)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let rows = ours(summary_rows(&pool, now, date, true).await.unwrap());
+            assert_eq!(rows[0].destination_name.as_deref(), Some(named));
+        }
 
         record_summary(&pool, USER, date, now).await.unwrap();
         assert!(
