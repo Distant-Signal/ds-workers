@@ -1519,15 +1519,15 @@ async fn enqueue_needs_attention(
 ) -> anyhow::Result<()> {
     let payload = NotificationPayload {
         title: "Your regular journey needs attention".to_string(),
-        body: format!(
-            "No {} service was found for today within your usual window.",
-            push_route(
+        body: needs_attention_body(
+            &push_route(
                 Some(&leg.origin_crs),
                 leg.origin_name.as_deref(),
                 Some(&leg.destination_crs),
                 leg.destination_name.as_deref(),
             )
-            .unwrap_or_default()
+            .unwrap_or_default(),
+            leg,
         ),
         url: format!("/journeys/{}", leg.journey_public_id),
         tag: push_ids::leg_unmatched_tag(&leg.journey_leg_public_id),
@@ -1546,11 +1546,24 @@ async fn enqueue_needs_attention(
     .await
 }
 
+/// The "needs attention" text. On a day its owner edited or whose plan broke,
+/// the api's sweep didn't look at every way there: it can't say there are no
+/// trains.
+fn needs_attention_body(route: &str, leg: &queries::CommitCheckLeg) -> String {
+    if leg.plans_the_rest && leg.regular_plan_status.as_deref() == Some("no_service") {
+        return format!(
+            "We couldn't plan the rest of your journey today. Tap to pick a train for {route}."
+        );
+    }
+    format!("No {route} service was found for today within your usual window.")
+}
+
 /// Stage 2b of [`run_template_sweep_cycle`] (regular journeys phase 3,
 /// §6.5): templates with a target are planned by the api's plan sweep, not
 /// stage 2, so their "needs attention" push reads the sweep's
 /// `no_service` (decided only on a published day) instead of an empty
-/// candidate list. Same push, tag and once-only rule as stage 2's, sent
+/// candidate list. One push a journey, for the first of its legs that is due:
+/// the day is planned as one. Same push and tag as stage 2's, sent
 /// from the same lead before the leg's window, in either mode (a remind
 /// mode journey with no way there gets this instead of the pick reminder).
 async fn notify_no_service_target_legs(
@@ -1561,24 +1574,30 @@ async fn notify_no_service_target_legs(
     lead_minutes: i64,
     failures: &mut LegFailures,
 ) -> anyhow::Result<()> {
+    let mut told: Option<String> = None;
     for leg in queries::no_service_target_legs(pool, today).await? {
-        notify_no_service_leg(pool, queue, &leg, now, lead_minutes)
-            .await
-            .or_else(|err| failures.next_leg(err, "needs attention", leg.journey_leg_id))?;
+        if told.as_ref() == Some(&leg.journey_public_id) {
+            continue;
+        }
+        match notify_no_service_leg(pool, queue, &leg, now, lead_minutes).await {
+            Ok(true) => told = Some(leg.journey_public_id),
+            Ok(false) => {}
+            Err(err) => failures.next_leg(err, "needs attention", leg.journey_leg_id)?,
+        }
     }
     Ok(())
 }
 
-/// [`notify_no_service_target_legs`] for one leg.
+/// [`notify_no_service_target_legs`] for one leg: `true` when it was pushed.
 async fn notify_no_service_leg(
     pool: &PgPool,
     queue: &Queue,
     leg: &queries::CommitCheckLeg,
     now: DateTime<Utc>,
     lead_minutes: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if !leg.notify_attention {
-        return Ok(());
+        return Ok(false);
     }
     let window = decision::commit_check_window(
         leg.depart_after,
@@ -1587,25 +1606,16 @@ async fn notify_no_service_leg(
         leg.arrive_before,
     );
     let Some(bound) = window.due_check_bound() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(due_bound_utc) = london_to_utc(leg.service_date.and_time(bound)) else {
-        return Ok(());
+        return Ok(false);
     };
     if !decision::is_due_for_commit_check(now, due_bound_utc, lead_minutes) {
-        return Ok(());
-    }
-    let already_notified =
-        queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
-            .await?
-            .unwrap_or(false);
-    if decision::decide_unmatched_notification(already_notified)
-        != decision::NotifyDecision::NotifyNow
-    {
-        return Ok(());
+        return Ok(false);
     }
     enqueue_needs_attention(pool, queue, leg, now).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Stage 1 of [`run_template_sweep_cycle`] for one service date: mints
@@ -3408,6 +3418,7 @@ mod sweep_cycle_tests {
             notify_attention: true,
             has_usual_itinerary: true,
             regular_plan_status: status.map(str::to_string),
+            plans_the_rest: false,
             plan_reason: reason.map(str::to_string),
             plan_departure: departure.map(|d| d.parse().unwrap()),
             plan_leave_by: None,
@@ -3483,6 +3494,26 @@ mod sweep_cycle_tests {
                 "{body}"
             );
         }
+    }
+
+    /// Only a day its owner edited, or that broke, has trains the sweep's
+    /// `no_service` doesn't count, so only there is it about the rest.
+    #[test]
+    fn needs_attention_only_says_there_is_no_train_when_all_were_looked_at() {
+        let route = "Woking to London Waterloo";
+        let mut leg = reminder_leg(Some("no_service"), None, None);
+        let none = "No Woking to London Waterloo service was found for today within your \
+                    usual window.";
+        assert_eq!(needs_attention_body(route, &leg), none);
+        leg.plans_the_rest = true;
+        assert_eq!(
+            needs_attention_body(route, &leg),
+            "We couldn't plan the rest of your journey today. Tap to pick a train for Woking to \
+             London Waterloo."
+        );
+        // The notifier's own search, for a day the sweep doesn't plan.
+        leg.regular_plan_status = None;
+        assert_eq!(needs_attention_body(route, &leg), none);
     }
 
     /// The leave-by joins the pick reminder when the shared SQL computed
@@ -4028,13 +4059,22 @@ mod sweep_cycle_tests {
             }
 
             sqlx::query(
-                "UPDATE journeys SET regular_plan_status = 'no_service', regular_plan = '{}', \
+                "UPDATE journeys SET regular_plan_status = 'no_service', \
+                        regular_plan = '{\"ownerEdits\": {\"added\": [], \"removed\": []}}', \
                         regular_planned_at = now() WHERE source_template_id = $1",
             )
             .bind(template_id)
             .execute(&pool)
             .await
             .expect("the sweep found no way there");
+            let legs = queries::no_service_target_legs(&pool, today)
+                .await
+                .expect("read the legs");
+            let leg = legs
+                .iter()
+                .find(|leg| leg.journey_leg_id == leg_id)
+                .expect("the day's leg");
+            assert!(leg.plans_the_rest, "{mode}");
             sweep_and_drain(&pool, london_now(today, 6, 40), 120)
                 .await
                 .expect("sweep at 06:40");
@@ -4052,6 +4092,85 @@ mod sweep_cycle_tests {
             cleanup_template_fixture(&pool, user_id, template_id).await;
             seed_user(&pool, user_id).await;
         }
+        cleanup_user(&pool, user_id).await;
+    }
+
+    /// A day with two legs to pick a train for is one push, about the first;
+    /// and one whose plan broke isn't said to have no trains.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn a_no_service_day_with_two_open_legs_is_pushed_once() {
+        let pool = connect().await;
+        let user_id = "TEST-SWEEP-NO-SERVICE-TWO-LEGS-USER";
+        let today = today_london();
+        seed_user(&pool, user_id).await;
+        let template_id = seed_auto_template(
+            &pool,
+            user_id,
+            "E2E No Service Twice",
+            today,
+            chrono::NaiveTime::from_hms_opt(8, 0, 0),
+            chrono::NaiveTime::from_hms_opt(8, 10, 0),
+        )
+        .await;
+        make_target_template(&pool, template_id).await;
+        sweep_and_drain(&pool, london_now(today, 5, 0), 120)
+            .await
+            .expect("sweep at 05:00");
+        let (first, _, _) = template_leg_state(&pool, template_id).await;
+        let (journey_id, second): (i64, i64) = sqlx::query_as(
+            "INSERT INTO journey_legs \
+                (journey_id, leg_order, origin_crs, destination_crs, service_date, match_mode, \
+                 depart_after, depart_before) \
+             SELECT journey_id, 2, 'WOK', 'WAT', service_date, 'unmatched', '08:20', '08:30' \
+             FROM journey_legs WHERE id = $1 RETURNING journey_id, id",
+        )
+        .bind(first)
+        .fetch_one(&pool)
+        .await
+        .expect("a second leg");
+        sqlx::query(
+            "UPDATE journeys SET regular_plan_status = 'no_service', regular_plan = '{}', \
+                    regular_planned_at = now() WHERE id = $1",
+        )
+        .bind(journey_id)
+        .execute(&pool)
+        .await
+        .expect("the sweep found no way there");
+        let legs = async || {
+            let mut legs = queries::no_service_target_legs(&pool, today)
+                .await
+                .expect("read the legs");
+            legs.retain(|leg| leg.user_id == user_id);
+            legs
+        };
+        let read = legs().await;
+        let ids: Vec<i64> = read.iter().map(|leg| leg.journey_leg_id).collect();
+        assert_eq!(ids, [first, second]);
+        assert!(read.iter().all(|leg| !leg.plans_the_rest));
+        sqlx::query(
+            "INSERT INTO journey_breaks (journey_id, user_id, cause, fault, severity, \
+                 break_position, fingerprint, status) \
+             VALUES ($1, $2, 'connection_missed', 'operator', 1, 1, 'f', 'recovered')",
+        )
+        .bind(journey_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed break");
+        assert!(legs().await.iter().all(|leg| leg.plans_the_rest));
+
+        // Both are inside the two hours, then again on later ticks.
+        for (hour, minute) in [(6, 40), (6, 50), (7, 30)] {
+            sweep_and_drain(&pool, london_now(today, hour, minute), 120)
+                .await
+                .expect("sweep");
+            assert!(reminded_at(&pool, user_id, first).await.is_some());
+            assert_eq!(reminded_at(&pool, user_id, second).await, None);
+        }
+        assert!(legs().await.is_empty());
+
+        cleanup_template_fixture(&pool, user_id, template_id).await;
         cleanup_user(&pool, user_id).await;
     }
 
