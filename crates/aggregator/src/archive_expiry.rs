@@ -37,7 +37,11 @@
 //! `ARCHIVE_EXPIRY_MAX_DELETES_PER_RUN` objects, oldest service date first,
 //! one single-object `DELETE` each (bulk `DeleteObjects` is disabled on the
 //! archive client).
+//!
+//! A run with a failure is tried again after a growing wait ([`Pacer`]);
+//! those retries share one run's delete cap.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +50,7 @@ use chrono::{NaiveDate, Utc};
 use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use tokio::time::Instant;
 
 /// The hard retention floor, in days. Not configurable: a typo'd or hostile
 /// `ARCHIVE_EXPIRY_RETENTION_DAYS` below this refuses to start rather than
@@ -66,6 +71,15 @@ pub(crate) const EXPIRY_TABLES: &[&str] = &[
 /// Stop a run after this many consecutive failed DELETEs: the store is
 /// probably down, and the next run retries.
 const MAX_CONSECUTIVE_DELETE_FAILURES: u32 = 10;
+
+/// The wait after a first failed run. It doubles with each further failure in
+/// a row, up to [`RETRY_MAX`], and is never longer than the interval.
+const RETRY_BASE: Duration = Duration::from_mins(5);
+const RETRY_MAX: Duration = Duration::from_hours(1);
+
+/// Failed DELETEs, and separately refused keys, logged individually per run;
+/// the rest are only counted.
+const DELETE_ERROR_LOG_LIMIT: u64 = 20;
 
 /// Unmatched keys logged individually per table per run; the rest are only
 /// counted.
@@ -94,12 +108,14 @@ pub(crate) struct ExpiryArgs {
     #[arg(long, env, default_value_t = 730)]
     pub archive_expiry_retention_days: i64,
 
-    /// Seconds between expiry runs. The first run starts at startup.
+    /// Seconds from the end of a clean run to the next. The first run starts
+    /// at startup, and a run with a failure is retried sooner.
     #[arg(long, env, default_value_t = 86_400)]
     pub archive_expiry_interval_secs: u64,
 
     /// Circuit breaker: the most objects one run deletes (or, in dry-run,
-    /// would delete).
+    /// would delete). A failed run and its retries share it: no more than
+    /// this many DELETEs are sent within one interval.
     #[arg(long, env, default_value_t = 20_000)]
     pub archive_expiry_max_deletes_per_run: u64,
 
@@ -268,8 +284,20 @@ pub(crate) struct ExpiryOutcome {
     /// Oldest matching `service_date` seen per table, expired or not.
     pub oldest: Vec<(&'static str, NaiveDate)>,
     pub list_errors: u64,
+    /// Failed DELETEs.
     pub delete_errors: u64,
+    /// Keys the pre-delete check refused; no DELETE was sent.
+    pub refused: u64,
+    /// DELETEs sent, whatever the answer: one that failed may still have
+    /// removed its object, so all of them count towards the cap.
+    pub delete_attempts: u64,
     pub cap_reached: bool,
+}
+
+impl ExpiryOutcome {
+    fn has_errors(&self) -> bool {
+        self.list_errors > 0 || self.delete_errors > 0 || self.refused > 0
+    }
 }
 
 fn bump(v: &mut Vec<(&'static str, u64)>, table: &'static str, n: u64) {
@@ -304,11 +332,12 @@ pub(crate) fn init_metrics(settings: &ExpirySettings) {
         metrics::counter!(metric_name("aggregator_archive_expiry_skipped_unmatched_total"), "table" => table)
             .increment(0);
     }
-    for stage in ["list", "delete"] {
+    for stage in ["list", "delete", "refused"] {
         metrics::counter!(metric_name("aggregator_archive_expiry_errors_total"), "stage" => stage)
             .increment(0);
     }
     metrics::counter!(metric_name("aggregator_archive_expiry_cap_reached_total")).increment(0);
+    set_consecutive_failed_runs(0);
     metrics::gauge!(metric_name("aggregator_archive_expiry_dry_run")).set(if settings.dry_run {
         1.0
     } else {
@@ -316,6 +345,26 @@ pub(crate) fn init_metrics(settings: &ExpirySettings) {
     });
     metrics::gauge!(metric_name("aggregator_archive_expiry_retention_days"))
         .set(settings.retention_days as f64);
+}
+
+/// Runs with a failure since the last clean one (or since startup): 0 once a
+/// retry has worked, so an alert on it ends with the fault.
+fn set_consecutive_failed_runs(runs: u32) {
+    metrics::gauge!(ds_runtime::metrics::metric_name(
+        "aggregator_archive_expiry_consecutive_failed_runs"
+    ))
+    .set(f64::from(runs));
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a Unix timestamp stays far below 2^52"
+)]
+fn record_success() {
+    metrics::gauge!(ds_runtime::metrics::metric_name(
+        "aggregator_archive_expiry_last_success_timestamp_seconds"
+    ))
+    .set(Utc::now().timestamp() as f64);
 }
 
 /// Runs expiry over one archive: the archive's own store and prefix.
@@ -360,15 +409,17 @@ impl Expirer {
             .any(|p| key.starts_with(p))
     }
 
-    /// One expiry pass against rail day `today`. Never returns an error:
-    /// list and delete failures are counted (and logged) in the outcome and
-    /// in `aggregator_archive_expiry_errors_total`, and retried next run.
+    /// One expiry pass against rail day `today`, deleting at most
+    /// `max_deletes` objects (what [`Pacer::budget`] leaves of the cap).
+    /// Never returns an error: list and delete failures are counted (and
+    /// logged) in the outcome and in
+    /// `aggregator_archive_expiry_errors_total`; [`expiry_loop`] retries.
     #[expect(
         clippy::cast_precision_loss,
         clippy::too_many_lines,
         reason = "metric gauges take f64, and these counts and timestamps stay far below 2^52; long but linear; splitting it would scatter its shared state across helpers"
     )]
-    pub(crate) async fn run_once(&self, today: NaiveDate) -> ExpiryOutcome {
+    pub(crate) async fn run_once(&self, today: NaiveDate, max_deletes: u64) -> ExpiryOutcome {
         use ds_runtime::metrics::metric_name;
         let retention = self.settings.retention_days;
         let mut out = ExpiryOutcome::default();
@@ -445,16 +496,17 @@ impl Expirer {
 
         // Oldest service date first, then key order.
         expired.sort_by(|a, b| (a.0, a.1.as_ref()).cmp(&(b.0, b.1.as_ref())));
-        let cap = usize::try_from(self.settings.max_deletes_per_run).unwrap_or(usize::MAX);
+        let cap = usize::try_from(max_deletes).unwrap_or(usize::MAX);
         if expired.len() > cap {
             out.cap_reached = true;
             metrics::counter!(metric_name("aggregator_archive_expiry_cap_reached_total"))
                 .increment(1);
             tracing::warn!(
                 candidates = expired.len(),
-                cap,
-                "archive expiry: more expired objects than ARCHIVE_EXPIRY_MAX_DELETES_PER_RUN; \
-                 handling the oldest {cap} this run"
+                max_deletes_per_run = self.settings.max_deletes_per_run,
+                budget = max_deletes,
+                "archive expiry: more expired objects than this run may delete (budget: what is \
+                 left of ARCHIVE_EXPIRY_MAX_DELETES_PER_RUN); handling the oldest {cap}"
             );
             expired.truncate(cap);
         }
@@ -473,15 +525,20 @@ impl Expirer {
                 if recheck.is_none_or(|k| !is_expired(k.service_date, today, retention))
                     || self.protected(key.as_ref())
                 {
-                    tracing::error!(
-                        key = key.as_ref(),
-                        "archive expiry: refusing to delete a key that failed the pre-delete check"
-                    );
-                    out.delete_errors += 1;
-                    metrics::counter!(metric_name("aggregator_archive_expiry_errors_total"), "stage" => "delete")
+                    out.refused += 1;
+                    if out.refused <= DELETE_ERROR_LOG_LIMIT {
+                        tracing::error!(
+                            key = key.as_ref(),
+                            "archive expiry: refusing to delete a key that failed the pre-delete check"
+                        );
+                    } else if out.refused == DELETE_ERROR_LOG_LIMIT + 1 {
+                        tracing::error!("archive expiry: further refused keys not logged this run");
+                    }
+                    metrics::counter!(metric_name("aggregator_archive_expiry_errors_total"), "stage" => "refused")
                         .increment(1);
                     continue;
                 }
+                out.delete_attempts += 1;
                 match self.store.delete(key).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {
                         consecutive_failures = 0;
@@ -495,11 +552,17 @@ impl Expirer {
                         out.delete_errors += 1;
                         metrics::counter!(metric_name("aggregator_archive_expiry_errors_total"), "stage" => "delete")
                             .increment(1);
-                        tracing::error!(
-                            error = format!("{err:#}"),
-                            key = key.as_ref(),
-                            "archive expiry: DELETE failed; retrying next run"
-                        );
+                        if out.delete_errors <= DELETE_ERROR_LOG_LIMIT {
+                            tracing::error!(
+                                error = format!("{err:#}"),
+                                key = key.as_ref(),
+                                "archive expiry: DELETE failed; retrying next run"
+                            );
+                        } else if out.delete_errors == DELETE_ERROR_LOG_LIMIT + 1 {
+                            tracing::error!(
+                                "archive expiry: further failed DELETEs not logged this run"
+                            );
+                        }
                         if consecutive_failures >= MAX_CONSECUTIVE_DELETE_FAILURES {
                             tracing::error!(
                                 "archive expiry: too many consecutive DELETE failures; stopping this run"
@@ -514,12 +577,6 @@ impl Expirer {
             metrics::gauge!(metric_name("aggregator_archive_expiry_would_delete"), "table" => table)
                 .set(get(&out.would_delete, table) as f64);
         }
-        if out.list_errors == 0 && out.delete_errors == 0 {
-            metrics::gauge!(metric_name(
-                "aggregator_archive_expiry_last_success_timestamp_seconds"
-            ))
-            .set(Utc::now().timestamp() as f64);
-        }
         tracing::info!(
             dry_run = self.settings.dry_run,
             retention_days = retention,
@@ -531,6 +588,9 @@ impl Expirer {
             oldest = ?out.oldest,
             list_errors = out.list_errors,
             delete_errors = out.delete_errors,
+            refused = out.refused,
+            delete_attempts = out.delete_attempts,
+            budget = max_deletes,
             cap_reached = out.cap_reached,
             "archive expiry run complete"
         );
@@ -538,16 +598,101 @@ impl Expirer {
     }
 }
 
-/// The expiry task: one run at startup, then every `interval`. Runs on its
-/// own task so neither a slow LIST nor a store outage touches aggregation
-/// or the retention prunes.
+/// Decides when the next run starts and how many objects it may delete.
+///
+/// A clean run is followed by the normal interval; a failed one by a wait
+/// that doubles from [`RETRY_BASE`] to [`RETRY_MAX`]. The delete cap covers
+/// any span of one interval, so retries only get what earlier runs left. The
+/// state is per process: a restart starts again with a full cap.
+#[derive(Debug)]
+struct Pacer {
+    interval: Duration,
+    max_deletes: u64,
+    failed_runs: u32,
+    /// When each run that sent DELETEs ended, and how many it sent.
+    spent: VecDeque<(Instant, u64)>,
+}
+
+impl Pacer {
+    fn new(settings: &ExpirySettings) -> Self {
+        Self {
+            interval: settings.interval,
+            max_deletes: settings.max_deletes_per_run,
+            failed_runs: 0,
+            spent: VecDeque::new(),
+        }
+    }
+
+    /// The deletes left at `now`: the cap less those sent within the last
+    /// interval.
+    fn budget(&mut self, now: Instant) -> u64 {
+        while self
+            .spent
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= self.interval)
+        {
+            self.spent.pop_front();
+        }
+        let sent = self.spent.iter().map(|(_, n)| n).sum();
+        self.max_deletes.saturating_sub(sent)
+    }
+
+    /// Records a run that was given `budget` and ended at `now`, and returns
+    /// the wait before the next one. `failed_runs` is 0 afterwards only if
+    /// the run was clean.
+    fn after_run(&mut self, out: &ExpiryOutcome, budget: u64, now: Instant) -> Duration {
+        if out.delete_attempts > 0 {
+            self.spent.push_back((now, out.delete_attempts));
+        }
+        if !out.has_errors() {
+            // A retry that only had room for part of the work may never have
+            // reached what failed before, so it settles nothing. An interval
+            // from now the whole cap is free again, and that run decides.
+            let cut_short = out.cap_reached && budget < self.max_deletes;
+            if !cut_short {
+                self.failed_runs = 0;
+            }
+            return self.interval;
+        }
+        self.failed_runs = self.failed_runs.saturating_add(1);
+        let backoff = RETRY_BASE
+            .saturating_mul(2u32.saturating_pow(self.failed_runs - 1))
+            .min(RETRY_MAX)
+            .min(self.interval);
+        if self.budget(now) > 0 {
+            return backoff;
+        }
+        // Nothing may be deleted until the oldest spend is an interval old.
+        let refill = self.spent.front().map_or(Duration::ZERO, |(at, _)| {
+            self.interval.saturating_sub(now.duration_since(*at))
+        });
+        backoff.max(refill)
+    }
+}
+
+/// The expiry task: one run at startup, then another `interval` after each
+/// clean run, or sooner after a failed one ([`Pacer`]). Runs on its own task
+/// so neither a slow LIST nor a store outage touches aggregation or the
+/// retention prunes. It holds nothing between runs, so dropping it mid-wait
+/// (how the process shuts down) is safe.
 pub(crate) async fn expiry_loop(expirer: Expirer) {
-    let mut interval = tokio::time::interval(expirer.settings.interval);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pacer = Pacer::new(expirer.settings());
     loop {
-        interval.tick().await;
         let today = common::rail_day::current_rail_day(Utc::now());
-        expirer.run_once(today).await;
+        let budget = pacer.budget(Instant::now());
+        let out = expirer.run_once(today, budget).await;
+        let wait = pacer.after_run(&out, budget, Instant::now());
+        set_consecutive_failed_runs(pacer.failed_runs);
+        if pacer.failed_runs == 0 {
+            record_success();
+        } else {
+            tracing::warn!(
+                failed_runs = pacer.failed_runs,
+                retry_in_secs = wait.as_secs(),
+                "archive expiry: failures not yet cleared by a clean run; retrying"
+            );
+        }
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -556,6 +701,7 @@ mod tests {
     use super::*;
     use object_store::PutPayload;
     use object_store::memory::InMemory;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const PREFIX: &str = "mine-bringer/distant-signal-archive";
@@ -756,12 +902,32 @@ mod tests {
         assert!(refuse(&fast, true, PREFIX).contains("INTERVAL"));
     }
 
+    type KeyPick = fn(&str) -> bool;
+
     /// `InMemory` that counts DELETE calls, so a test can assert "no DELETE
-    /// was sent" rather than only "the objects are still there".
+    /// was sent" rather than only "the objects are still there". It can also
+    /// fail LISTs and DELETEs, and notes when each run started.
     #[derive(Debug, Default)]
     struct CountingStore {
         inner: InMemory,
         deletes: AtomicU64,
+        /// Fail LISTs of directories containing this ("" fails them all).
+        unlistable: Mutex<Option<&'static str>>,
+        /// Fail DELETEs of the keys this picks.
+        undeletable: Mutex<Option<KeyPick>>,
+        /// How long each DELETE takes.
+        delete_time: Mutex<Duration>,
+        /// When each DELETE was sent.
+        delete_times: Mutex<Vec<Instant>>,
+        /// When the first table of each run was listed.
+        runs: Mutex<Vec<Instant>>,
+    }
+
+    fn down() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "CountingStore",
+            source: "unreachable".into(),
+        }
     }
 
     impl std::fmt::Display for CountingStore {
@@ -800,13 +966,32 @@ mod tests {
         ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
             // `ObjectStoreExt::delete` makes one call per key.
             self.deletes.fetch_add(1, Ordering::SeqCst);
-            self.inner.delete_stream(locations)
+            self.delete_times.lock().unwrap().push(Instant::now());
+            let undeletable = *self.undeletable.lock().unwrap();
+            let delete_time = *self.delete_time.lock().unwrap();
+            let locations = locations.then(move |location| async move {
+                if !delete_time.is_zero() {
+                    tokio::time::sleep(delete_time).await;
+                }
+                match (location, undeletable) {
+                    (Ok(key), Some(fails)) if fails(key.as_ref()) => Err(down()),
+                    (location, _) => location,
+                }
+            });
+            self.inner.delete_stream(locations.boxed())
         }
         fn list(
             &self,
             prefix: Option<&Path>,
         ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
+            if prefix.is_some_and(|p| p.as_ref().ends_with(EXPIRY_TABLES[0])) {
+                self.runs.lock().unwrap().push(Instant::now());
+            }
+            let unlistable = *self.unlistable.lock().unwrap();
+            if prefix.is_some_and(|p| unlistable.is_some_and(|part| p.as_ref().contains(part))) {
+                return futures_util::stream::iter([Err(down())]).boxed();
+            }
             self.inner.list(prefix)
         }
         async fn list_with_delimiter(
@@ -825,6 +1010,7 @@ mod tests {
         }
     }
 
+    const CAP: u64 = 20_000;
     const TODAY: &str = "2028-10-01";
     const PROTECTED_KEY: &str = "mine-bringer/backups/postgres/2020-01-01.sql.zst.age";
     const STRAY_KEY: &str =
@@ -868,7 +1054,7 @@ mod tests {
         let store = seeded().await;
         let before = keys(&store).await;
         let e = Expirer::new(store.clone(), prefix(), settings(true, 20_000));
-        let out = e.run_once(d(TODAY)).await;
+        let out = e.run_once(d(TODAY), CAP).await;
 
         assert_eq!(
             store.deletes.load(Ordering::SeqCst),
@@ -894,7 +1080,7 @@ mod tests {
     async fn live_run_deletes_only_expired_matching_keys() {
         let store = seeded().await;
         let e = Expirer::new(store.clone(), prefix(), settings(false, 20_000));
-        let out = e.run_once(d(TODAY)).await;
+        let out = e.run_once(d(TODAY), CAP).await;
 
         assert_eq!(get(&out.deleted, "trains"), 2);
         assert_eq!(get(&out.deleted, "train_movement_events"), 1);
@@ -909,7 +1095,7 @@ mod tests {
         assert_eq!(keys(&store).await, expected);
 
         // A second run finds nothing more to do.
-        let again = e.run_once(d(TODAY)).await;
+        let again = e.run_once(d(TODAY), CAP).await;
         assert_eq!(again.deleted, []);
         assert_eq!(get(&again.candidates, "trains"), 0);
     }
@@ -918,7 +1104,7 @@ mod tests {
     async fn the_cap_limits_a_run_to_the_oldest_dates() {
         let store = seeded().await;
         let e = Expirer::new(store.clone(), prefix(), settings(false, 2));
-        let out = e.run_once(d(TODAY)).await;
+        let out = e.run_once(d(TODAY), 2).await;
         assert!(out.cap_reached);
         assert_eq!(
             get(&out.candidates, "trains"),
@@ -933,10 +1119,470 @@ mod tests {
         // In dry-run the cap bounds would_delete the same way.
         let store = seeded().await;
         let dry = Expirer::new(store.clone(), prefix(), settings(true, 1));
-        let out = dry.run_once(d(TODAY)).await;
+        let out = dry.run_once(d(TODAY), 1).await;
         assert!(out.cap_reached);
         assert_eq!(get(&out.would_delete, "train_movement_events"), 1);
         assert_eq!(get(&out.would_delete, "trains"), 0);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    }
+
+    const MINUTE: u64 = 60;
+    const DAY: u64 = 86_400;
+
+    /// Adds objects expired by the real clock, which [`expiry_loop`] reads
+    /// ([`seeded`]'s are only expired on [`TODAY`]).
+    async fn add_expired(store: &CountingStore, ids: std::ops::Range<i64>) {
+        for id in ids {
+            store
+                .put(
+                    &Path::from(key("trains", "2020-01-01", id)),
+                    PutPayload::from_static(b"x"),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn long_expired(objects: i64) -> Arc<CountingStore> {
+        let store = Arc::new(CountingStore::default());
+        add_expired(&store, 0..objects).await;
+        store
+    }
+
+    /// Seconds between the starts of consecutive runs.
+    fn waits(store: &CountingStore) -> Vec<u64> {
+        let runs = store.runs.lock().unwrap();
+        runs.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect()
+    }
+
+    fn start(store: &Arc<CountingStore>, settings: ExpirySettings) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(expiry_loop(Expirer::new(store.clone(), prefix(), settings)))
+    }
+
+    /// Lets paused time pass, ending between runs rather than on one.
+    async fn pass(secs: u64) {
+        tokio::time::sleep(Duration::from_secs(secs) + Duration::from_millis(500)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_run_is_retried_soon_then_the_interval_returns() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let failed_runs = |n: u32| {
+            let rendered = recorder.handle().render();
+            let line =
+                format!("distant_signal_aggregator_archive_expiry_consecutive_failed_runs {n}\n");
+            assert!(rendered.contains(&line), "want {n}: {rendered}");
+        };
+        let store = long_expired(3).await;
+        *store.unlistable.lock().unwrap() = Some("");
+        let settings = settings(false, CAP);
+        init_metrics(&settings);
+        failed_runs(0);
+        let task = start(&store, settings);
+
+        pass(MINUTE).await;
+        failed_runs(1);
+        *store.unlistable.lock().unwrap() = None;
+        pass(5 * MINUTE).await;
+        assert_eq!(waits(&store), [5 * MINUTE]);
+        failed_runs(0);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 3);
+
+        // Clean runs keep to the interval, and a new fault starts from the
+        // shortest wait again.
+        pass(DAY).await;
+        *store.unlistable.lock().unwrap() = Some("");
+        pass(DAY + 5 * MINUTE).await;
+        assert_eq!(waits(&store), [5 * MINUTE, DAY, DAY, 5 * MINUTE]);
+        failed_runs(2);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_wait_grows_to_a_cap() {
+        let store = long_expired(3).await;
+        *store.unlistable.lock().unwrap() = Some("");
+        let task = start(&store, settings(false, CAP));
+        pass(DAY).await;
+        task.abort();
+        let waits = waits(&store);
+        assert_eq!(waits[..4], [5, 10, 20, 40].map(|m| m * MINUTE));
+        assert!(waits[4..].iter().all(|w| *w == 60 * MINUTE), "{waits:?}");
+        // A day-long fault costs about one run an hour.
+        assert_eq!(store.runs.lock().unwrap().len(), 27);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_never_wait_longer_than_the_interval() {
+        let store = long_expired(3).await;
+        *store.unlistable.lock().unwrap() = Some("");
+        let short = ExpirySettings {
+            interval: Duration::from_mins(7),
+            ..settings(false, CAP)
+        };
+        let task = start(&store, short);
+        pass(30 * MINUTE).await;
+        task.abort();
+        assert_eq!(waits(&store), [5, 7, 7, 7].map(|m| m * MINUTE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_and_its_retries_share_one_delete_cap() {
+        let store = long_expired(20).await;
+        // The oldest object of all can never be deleted, so every run fails.
+        *store.undeletable.lock().unwrap() = Some(|k| k.contains("part-0000000000000000000"));
+        let task = start(&store, settings(false, 4));
+        pass(MINUTE).await;
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 4);
+        // The cap is spent, so there is no retry until a day has passed.
+        pass(DAY - 2 * MINUTE).await;
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 4);
+        assert_eq!(waits(&store), [] as [u64; 0]);
+        pass(2 * MINUTE).await;
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 8);
+        assert_eq!(waits(&store), [DAY]);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_cut_short_by_the_cap_does_not_count_as_clean() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let state = || {
+            let rendered = recorder.handle().render();
+            (
+                metric(&rendered, "consecutive_failed_runs"),
+                metric(&rendered, "last_success_timestamp_seconds").is_some(),
+            )
+        };
+        let store = Arc::new(CountingStore::default());
+        add_expired(&store, 10..13).await;
+        *store.undeletable.lock().unwrap() = Some(|k| k.contains("part-0000000000000000012"));
+        let task = start(&store, settings(false, 4));
+        pass(MINUTE).await;
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 3);
+        assert_eq!(state(), (Some(1.0), false));
+
+        // The one DELETE left goes to a key that sorts before the failed one.
+        add_expired(&store, 0..1).await;
+        pass(5 * MINUTE).await;
+        assert_eq!(waits(&store), [5 * MINUTE]);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 4);
+        assert_eq!(keys(&store).await, [key("trains", "2020-01-01", 12)]);
+        assert_eq!(state(), (Some(1.0), false), "the failed key wasn't tried");
+
+        // With the whole cap free again, the next run does settle it.
+        *store.undeletable.lock().unwrap() = None;
+        pass(DAY).await;
+        assert_eq!(waits(&store), [5 * MINUTE, DAY]);
+        assert_eq!(keys(&store).await, [] as [String; 0]);
+        assert_eq!(state(), (Some(0.0), true));
+        task.abort();
+    }
+
+    /// The retry has less than the cap left here too, but room for all of
+    /// the work, so it does settle the failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_gets_through_everything_is_clean() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let store = long_expired(3).await;
+        *store.undeletable.lock().unwrap() = Some(|k| k.contains("part-0000000000000000002"));
+        let task = start(&store, settings(false, CAP));
+        pass(MINUTE).await;
+        let rendered = recorder.handle().render();
+        assert_eq!(metric(&rendered, "consecutive_failed_runs"), Some(1.0));
+        assert_eq!(metric(&rendered, "last_success_timestamp_seconds"), None);
+
+        *store.undeletable.lock().unwrap() = None;
+        pass(5 * MINUTE).await;
+        task.abort();
+        assert_eq!(waits(&store), [5 * MINUTE]);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 4);
+        let rendered = recorder.handle().render();
+        assert_eq!(metric(&rendered, "consecutive_failed_runs"), Some(0.0));
+        assert!(metric(&rendered, "last_success_timestamp_seconds").is_some());
+    }
+
+    /// The alerts need to see each series before its first error.
+    #[test]
+    fn every_error_stage_starts_at_zero() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || init_metrics(&settings(false, CAP)));
+        let rendered = recorder.handle().render();
+        for stage in ["list", "delete", "refused"] {
+            let series = format!("errors_total{{stage=\"{stage}\"}}");
+            assert_eq!(metric(&rendered, &series), Some(0.0), "{stage}");
+        }
+    }
+
+    /// More work than the cap is normal after a long outage: it must not
+    /// keep a repaired fault looking like a failure.
+    #[test]
+    fn a_full_budget_run_that_reaches_the_cap_is_clean() {
+        let mut pacer = Pacer::new(&settings(false, 4));
+        let now = Instant::now();
+        pacer.after_run(&outcome(1, 1), 4, now);
+        let capped = ExpiryOutcome {
+            cap_reached: true,
+            ..outcome(4, 0)
+        };
+        assert_eq!(pacer.after_run(&capped, 4, now), Duration::from_secs(DAY));
+        assert_eq!(pacer.failed_runs, 0);
+    }
+
+    fn outcome(delete_attempts: u64, delete_errors: u64) -> ExpiryOutcome {
+        ExpiryOutcome {
+            delete_errors,
+            delete_attempts,
+            ..ExpiryOutcome::default()
+        }
+    }
+
+    #[test]
+    fn a_spent_cap_waits_for_the_oldest_spend_but_never_less_than_the_backoff() {
+        let started = Instant::now();
+        let at = |minutes| started + Duration::from_mins(minutes);
+        let mut pacer = Pacer::new(&settings(false, 4));
+        assert_eq!(
+            pacer.after_run(&outcome(3, 1), 4, at(0)),
+            Duration::from_mins(5)
+        );
+        assert_eq!(pacer.budget(at(5)), 1);
+        // The oldest spend is an interval old 1435 minutes from now, the
+        // newest 1440.
+        assert_eq!(
+            pacer.after_run(&outcome(1, 1), 1, at(5)),
+            Duration::from_mins(1435)
+        );
+        assert_eq!(pacer.budget(at(1439)), 0);
+        assert_eq!(pacer.budget(at(1440)), 3);
+
+        // A spend that comes free in a minute doesn't cut the backoff.
+        let mut pacer = Pacer::new(&settings(false, 4));
+        pacer.after_run(&outcome(3, 1), 4, at(0));
+        assert_eq!(
+            pacer.after_run(&outcome(1, 1), 1, at(1439)),
+            Duration::from_mins(10)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_interval_sees_at_most_the_cap_in_deletes() {
+        const LIMIT: usize = 25;
+        // Every DELETE fails, so each run stops after ten: three part runs
+        // spend the cap. The first day's are slow and the rest instant, so a
+        // spend counted from its run's start would come free too early.
+        let store = long_expired(100).await;
+        *store.undeletable.lock().unwrap() = Some(|_| true);
+        *store.delete_time.lock().unwrap() = Duration::from_mins(10);
+        let task = start(&store, settings(false, LIMIT as u64));
+        pass(DAY / 2).await;
+        assert_eq!(store.deletes.load(Ordering::SeqCst), LIMIT as u64);
+        *store.delete_time.lock().unwrap() = Duration::ZERO;
+        pass(4 * DAY).await;
+        task.abort();
+
+        let sent = store.delete_times.lock().unwrap().clone();
+        assert!(sent.len() >= 4 * LIMIT, "only {} sent", sent.len());
+        for w in sent.windows(LIMIT + 1) {
+            assert!(
+                w[LIMIT] - w[0] >= Duration::from_secs(DAY),
+                "{} DELETEs in {:?}",
+                w.len(),
+                w[LIMIT] - w[0]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dry_run_spends_none_of_the_cap() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let store = long_expired(3).await;
+        // Another table fails, so the run is retried after listing its cap.
+        *store.unlistable.lock().unwrap() = Some("train_reasons");
+        let task = start(&store, settings(true, 3));
+        pass(15 * MINUTE).await;
+        task.abort();
+        assert_eq!(waits(&store), [5 * MINUTE, 10 * MINUTE]);
+        let rendered = recorder.handle().render();
+        assert_eq!(
+            metric(&rendered, r#"would_delete{table="trains"}"#),
+            Some(3.0)
+        );
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    }
+
+    /// The value of `distant_signal_aggregator_archive_expiry_<name>`.
+    fn metric(rendered: &str, name: &str) -> Option<f64> {
+        let series = format!("distant_signal_aggregator_archive_expiry_{name} ");
+        rendered
+            .lines()
+            .find_map(|l| l.strip_prefix(&series))
+            .map(|v| v.parse().unwrap())
+    }
+
+    /// Settings `from_args` refuses: a protected prefix inside the archive.
+    fn protecting_trains() -> ExpirySettings {
+        ExpirySettings {
+            protected_prefixes: vec![segments(&format!("{PREFIX}/trains"))],
+            ..settings(false, CAP)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_protected_key_is_refused_and_counts_as_an_error() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let store = seeded().await;
+        let e = Expirer::new(store.clone(), prefix(), protecting_trains());
+        let out = e.run_once(d(TODAY), CAP).await;
+        // Only the expired key of the unprotected table goes.
+        assert_eq!(out.deleted, [("train_movement_events", 1)]);
+        assert_eq!(
+            (out.refused, out.delete_attempts, out.delete_errors),
+            (2, 1, 0)
+        );
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 1);
+        for id in [1, 2] {
+            let kept = key(
+                "trains",
+                if id == 1 { "2026-09-29" } else { "2026-09-30" },
+                id,
+            );
+            assert!(keys(&store).await.contains(&kept), "{kept}");
+        }
+        let rendered = recorder.handle().render();
+        assert_eq!(
+            metric(&rendered, r#"errors_total{stage="refused"}"#),
+            Some(2.0)
+        );
+        assert_eq!(metric(&rendered, r#"errors_total{stage="delete"}"#), None);
+
+        // The loop treats it as a failed run.
+        let store = long_expired(1).await;
+        let task = start(&store, protecting_trains());
+        pass(5 * MINUTE).await;
+        task.abort();
+        assert_eq!(waits(&store), [5 * MINUTE]);
+        let rendered = recorder.handle().render();
+        assert_eq!(metric(&rendered, "consecutive_failed_runs"), Some(2.0));
+        assert_eq!(metric(&rendered, "last_success_timestamp_seconds"), None);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_stops_after_ten_failed_deletes_in_a_row() {
+        // Ids 0 to 4 fail and 5 goes, so the count starts again at 6.
+        let store = long_expired(40).await;
+        *store.undeletable.lock().unwrap() = Some(|k| !k.contains("part-0000000000000000005"));
+        let e = Expirer::new(store.clone(), prefix(), settings(false, CAP));
+        let out = e.run_once(d(TODAY), CAP).await;
+        assert_eq!((out.delete_attempts, out.delete_errors), (16, 15));
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 16);
+    }
+
+    /// Collects the messages logged at error level.
+    #[derive(Clone, Default)]
+    struct ErrorLog(Arc<Mutex<Vec<String>>>);
+
+    impl ErrorLog {
+        fn count(&self, part: &str) -> usize {
+            let messages = self.0.lock().unwrap();
+            messages.iter().filter(|m| m.contains(part)).count()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for ErrorLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            if *event.metadata().level() == tracing::Level::ERROR {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_deletes_and_refused_keys_are_logged_up_to_a_limit() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let log = ErrorLog::default();
+        // With one live dispatcher, tracing-core lets a callsite that a
+        // parallel test registers cache "never" for every thread. A second
+        // one turns that shortcut off.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
+
+        // Odd ids fail, so there are never ten failures in a row.
+        let store = long_expired(60).await;
+        *store.undeletable.lock().unwrap() = Some(odd_id);
+        let e = Expirer::new(store.clone(), prefix(), settings(false, CAP));
+        let out = e.run_once(d(TODAY), CAP).await;
+        assert_eq!(out.delete_errors, 30);
+        assert_eq!(log.count("DELETE failed"), 20);
+        assert_eq!(log.count("further failed DELETEs not logged"), 1);
+
+        let store = long_expired(30).await;
+        let e = Expirer::new(store, prefix(), protecting_trains());
+        let out = e.run_once(d(TODAY), CAP).await;
+        assert_eq!(out.refused, 30);
+        assert_eq!(log.count("refusing to delete"), 20);
+        assert_eq!(log.count("further refused keys not logged"), 1);
+    }
+
+    fn odd_id(key: &str) -> bool {
+        let id = key.trim_end_matches(".jsonl.zst");
+        id.ends_with(['1', '3', '5', '7', '9'])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_of_a_dry_run_delete_nothing() {
+        let store = long_expired(3).await;
+        let before = keys(&store).await;
+        *store.unlistable.lock().unwrap() = Some("");
+        let task = start(&store, settings(true, CAP));
+        pass(MINUTE).await;
+        *store.unlistable.lock().unwrap() = None;
+        pass(DAY).await;
+        task.abort();
+        assert_eq!(waits(&store), [5 * MINUTE]);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+        assert_eq!(keys(&store).await, before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_during_a_wait_ends_at_once() {
+        let store = long_expired(3).await;
+        *store.unlistable.lock().unwrap() = Some("");
+        let task = start(&store, settings(false, CAP));
+        pass(MINUTE).await;
+        let stopped = Instant::now();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(stopped.elapsed(), Duration::ZERO);
+        *store.unlistable.lock().unwrap() = None;
+        pass(DAY).await;
+        assert_eq!(store.runs.lock().unwrap().len(), 1);
         assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
     }
 }

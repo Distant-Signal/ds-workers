@@ -225,7 +225,8 @@ archive:
 ```
 
 A task in the aggregator, separate from the retention prunes, runs at
-startup and then every `intervalSecs`. For each of `trains`,
+startup and then `intervalSecs` after each clean run (a run with failures is
+retried sooner, see below). For each of `trains`,
 `train_movement_events`, `train_current_state` and `train_reasons` it lists
 `<prefix>/<table>/` (ListObjectsV2). It deletes an object only if all of
 these hold:
@@ -245,7 +246,19 @@ Keys that don't match are counted and logged (the first 20 per table per
 run), never deleted. Each run handles at most `maxDeletesPerRun` objects,
 oldest date first, and sends one single-object `DELETE` per object (bulk
 `DeleteObjects` is disabled on the archive client). After 10 consecutive
-failed DELETEs a run stops, and the next run retries.
+failed DELETEs a run stops, and the next run retries. At most 20 failed
+DELETEs and 20 refused keys are logged per run; the metrics count them all.
+
+A run with any failure (a LIST, a DELETE or a refused key) is tried again
+after 5 minutes, then 10, 20, 40 and at most 60, or `intervalSecs` if that is
+shorter. The first clean run restores the normal interval. A failed run and
+its retries share `maxDeletesPerRun`: every DELETE sent counts, failed or not,
+and no more than that are sent within any `intervalSecs`. Once they are spent,
+the next try waits until some come free, which can take up to `intervalSecs`.
+A retry with only part of the allowance left that couldn't get through every
+expired object doesn't count as clean, as it may not have reached what failed;
+the next run, `intervalSecs` later, has the whole allowance. The count is kept
+in memory, so a restart starts with a full allowance.
 
 The archive's S3 key may be able to delete other things in the same bucket
 (in production, the backups). So, at startup, the aggregator refuses to
@@ -260,13 +273,14 @@ Metrics, all registered at 0 at startup (names carry the
 | `aggregator_archive_expiry_candidates{table}` | Gauge: matching keys past retention in the last run, before the cap. |
 | `aggregator_archive_expiry_would_delete{table}` | Gauge: what the last dry run would have deleted, after the cap. 0 when live. |
 | `aggregator_archive_expiry_objects_deleted_total{table}` | Objects deleted. |
-| `aggregator_archive_expiry_errors_total{stage}` | `list`: a listing failed (that table is skipped for the run). `delete`: a DELETE failed or the pre-delete check refused a key. |
+| `aggregator_archive_expiry_errors_total{stage}` | `list`: a listing failed (that table is skipped for the run). `delete`: a DELETE failed. `refused`: the pre-delete check refused a key, which is a bug, as nothing it refuses should get that far. |
+| `aggregator_archive_expiry_consecutive_failed_runs` | Gauge: runs with a failure since the last clean one (or since startup). Back to 0 once a retry works. |
 | `aggregator_archive_expiry_skipped_unmatched_total{table}` | Keys under a table prefix that don't match the layout. Counted every run they are seen. |
 | `aggregator_archive_expiry_cap_reached_total` | Runs that hit `maxDeletesPerRun`. |
 | `aggregator_archive_oldest_service_date_seconds{table}` | Gauge: the oldest archived `service_date` (midnight UTC, Unix seconds). Unset until a run sees an object. |
 | `aggregator_archive_expiry_dry_run` | Gauge: 1 in dry-run, 0 live. |
 | `aggregator_archive_expiry_retention_days` | Gauge: the configured retention. |
-| `aggregator_archive_expiry_last_success_timestamp_seconds` | Gauge: when the last run with no errors finished. |
+| `aggregator_archive_expiry_last_success_timestamp_seconds` | Gauge: when the last clean run finished. Unset until there is one. |
 
 The chart's PrometheusRule adds `DistantSignalArchiveExpiryErrors`,
 `DistantSignalArchiveExpiryUnmatchedKeys`,
