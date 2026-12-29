@@ -2589,6 +2589,11 @@ pub(crate) struct CommitCheckLeg {
     /// 3, `journeys.regular_plan_status`): `pending`, `suggested`,
     /// `committed` or `no_service`; `None` when it never planned it.
     pub regular_plan_status: Option<String>,
+    /// The sweep's `no_service` isn't about every train there: the owner added,
+    /// edited or deleted a leg of the day (the api's `regular_plan.ownerEdits`),
+    /// so it only planned what is left, or the day has had a break, so it only
+    /// took off a withdrawn train.
+    pub plans_the_rest: bool,
     /// Why the sweep chose its suggestion: `usual`, `same_operator` or
     /// `best` (the usual train doesn't run that day).
     pub plan_reason: Option<String>,
@@ -2617,15 +2622,21 @@ static COMMIT_CHECK_LEGS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock:
 
 /// [`no_service_target_legs`]' query: [`COMMIT_CHECK_LEGS_SQL`]'s legs of
 /// templates with a target whose journey the plan sweep found no way for.
+/// In order, and none of a journey whose owner was pushed about one already.
 static NO_SERVICE_TARGET_LEGS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     commit_check_legs_sql(
         "AND jt.target_kind IS NOT NULL \
-         AND j.regular_plan_status = 'no_service'",
+         AND j.regular_plan_status = 'no_service' \
+         AND NOT EXISTS (SELECT 1 FROM journey_legs tl \
+                         JOIN journey_leg_notification_state ns \
+                           ON ns.journey_leg_id = tl.id AND ns.user_id = j.user_id \
+                         WHERE tl.journey_id = j.id AND ns.last_notified_unmatched) \
+         ORDER BY j.id, jl.leg_order",
     )
 });
 
 /// Today's (`$1`) unmatched train legs of active templates, with `filter`
-/// (more `AND` conditions on `jl`, `j` and `jt`) appended.
+/// (more `AND` conditions on `jl`, `j` and `jt`, and any order) appended.
 fn commit_check_legs_sql(filter: &str) -> String {
     use ds_store::trains::{LegEnd, leg_crs_sql};
     let origin = leg_crs_sql(LegEnd::Origin, "jl", "ts", "tr");
@@ -2640,7 +2651,11 @@ fn commit_check_legs_sql(filter: &str) -> String {
                 COALESCE(np.template_attention, TRUE) AS notify_attention, \
                 (CASE WHEN dov.template_id IS NOT NULL THEN dov.usual_itinerary IS NOT NULL \
                       ELSE jt.usual_itinerary IS NOT NULL END) AS has_usual_itinerary, \
-                j.regular_plan_status, j.regular_plan->>'reason' AS plan_reason, \
+                j.regular_plan_status, \
+                (COALESCE(j.regular_plan ? 'ownerEdits', FALSE) \
+                 OR EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id)) \
+                    AS plans_the_rest, \
+                j.regular_plan->>'reason' AS plan_reason, \
                 (j.regular_plan->'choice'->>'departure')::timestamptz AS plan_departure, \
                 plb.leave_by_at AS plan_leave_by, plb.departure AS plan_leave_by_departure \
          FROM journey_legs jl \
@@ -2686,7 +2701,8 @@ pub(crate) async fn unmatched_auto_legs_for_commit_check(
 /// Today's unmatched train legs of templates with a target, in either
 /// mode, whose journey the api's plan sweep found no way for
 /// (`regular_plan_status = 'no_service'`, decided only on a published day):
-/// the "needs attention" push's legs for regular journeys (§6.5).
+/// the "needs attention" push's legs for regular journeys (§6.5), until the
+/// journey has had it.
 pub(crate) async fn no_service_target_legs(
     pool: &PgPool,
     today: chrono::NaiveDate,
