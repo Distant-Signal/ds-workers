@@ -9,6 +9,7 @@ mod config;
 mod decision;
 mod hold;
 mod leave_reminder;
+mod leg_failures;
 mod line_recheck;
 mod push_ids;
 mod push_queue;
@@ -36,6 +37,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use config::Config;
+use leg_failures::LegFailures;
 use push_queue::{Delivered, PgBackend, PushJob, PushQueue};
 use send::{NotificationPayload, Pusher};
 use sqlx::PgPool;
@@ -1270,10 +1272,6 @@ async fn run_skip_check_cycle(
 /// `decision::commit_check_window`), so that time of day has to be
 /// controllable from a test rather than being whatever the clock happened to
 /// read while the suite ran.
-#[expect(
-    clippy::too_many_lines,
-    reason = "long but linear; splitting it would scatter its shared state across helpers"
-)]
 async fn run_template_sweep_cycle(
     pool: &PgPool,
     queue: &Queue,
@@ -1282,184 +1280,218 @@ async fn run_template_sweep_cycle(
     evening_hour: u32,
 ) -> anyhow::Result<()> {
     let (today, tomorrow) = decision::template_mint_dates(now, evening_hour);
+    // One person's failure costs nobody else their reminder: it is told at
+    // the end.
+    let mut failures = LegFailures::new("template sweep");
 
     // --- Stage 1: mint due occurrences (today, and tomorrow from the evening) ---
     for date in std::iter::once(today).chain(tomorrow) {
-        mint_due_occurrences(pool, date).await?;
+        mint_due_occurrences(pool, date, &mut failures).await?;
     }
 
     // --- Stage 2: commit-check due unmatched auto legs ---
     for leg in queries::unmatched_auto_legs_for_commit_check(pool, today).await? {
-        // A template leg is allowed to carry no time window at all (see
-        // `api::data::journey_templates::validate_template_leg`'s own doc
-        // comment) -- `unmatched_auto_legs_for_commit_check` does not filter
-        // such a leg out, so any subset of the four bounds can be `None`
-        // here. `decision::commit_check_window` classifies that subset;
-        // read its doc comment for the "due from midnight, so committed to
-        // an overnight train at the first tick after midnight" bug that
-        // replaced `unwrap_or(NaiveTime::MIN)` with this.
-        let window = decision::commit_check_window(
-            leg.depart_after,
-            leg.depart_before,
-            leg.arrive_after,
-            leg.arrive_before,
-        );
-        // Fully open: no stated time, so nothing to pick against but the
-        // clock, and the first hourly tick of the day would commit it to
-        // the first train of the day (DS-375). Left unmatched instead, as
-        // if the template were 'manual'; the website asks for a time, and
-        // the api refuses 'auto' for such a leg from now on.
-        let Some(bound) = window.due_check_bound() else {
-            continue;
-        };
-        let Some(due_bound_utc) = london_to_utc(leg.service_date.and_time(bound)) else {
-            continue; // nonexistent local time (spring-forward gap) -- best-effort, skip this tick
-        };
-        if !decision::is_due_for_commit_check(now, due_bound_utc, auto_commit_lead_minutes) {
-            continue;
-        }
-
-        let candidates = queries::schedule_candidates_for_leg(
-            pool,
-            &leg.origin_crs,
-            &leg.destination_crs,
-            leg.service_date,
-            leg.depart_after,
-            leg.depart_before,
-            leg.arrive_after,
-            leg.arrive_before,
-        )
-        .await?;
-
-        if candidates.is_empty() {
-            // "No service was found" is only honest if we actually HAVE
-            // today's timetable. Zero candidates against an unpublished day
-            // (a fresh environment, a schedule-reference outage, a late CIF
-            // delivery) is indistinguishable at this point from zero
-            // candidates against a real, complete timetable -- and this
-            // notification fires AT MOST ONCE per leg, ever
-            // (`decide_unmatched_notification`), so a false one sent now
-            // permanently silences the genuine one a real problem would
-            // warrant later this morning. Same "an empty result set can't
-            // tell you which of the two it is, so probe the day" reasoning
-            // `api::data::queries::schedule_destination_departures_published_for`
-            // already encodes for its own 404-versus-`200 []` split.
-            if !queries::schedule_published_for(pool, leg.service_date).await? {
-                tracing::info!(
-                    journey_leg_id = leg.journey_leg_id,
-                    service_date = %leg.service_date,
-                    "no schedule published for this leg's service date yet; deferring the \
-                     no-service-found determination to a later tick rather than notifying"
-                );
-                continue;
-            }
-            // The owner turned "needs attention" pushes off (DS-153).
-            if !leg.notify_attention {
-                continue;
-            }
-            let already_notified =
-                queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
-                    .await?
-                    .unwrap_or(false);
-            if decision::decide_unmatched_notification(already_notified)
-                != decision::NotifyDecision::NotifyNow
-            {
-                continue;
-            }
-            enqueue_needs_attention(pool, queue, &leg, now).await?;
-            continue;
-        }
-
-        let now_local = common::zone::london_time(now);
-        // `(day_offset, scheduled)` per candidate, not bare `scheduled` --
-        // `now_local` is always day_offset 0 here (this leg's
-        // `service_date` is `today`, by the `unmatched_auto_legs_for_commit_check`
-        // query's own scoping), so a genuine overnight candidate whose
-        // `day_offset` regressed past midnight before reaching this leg's
-        // origin must still compare correctly against it. See
-        // `decision::pick_nearest_to_now_candidate`'s own doc comment.
-        let day_offset_times: Vec<(u8, chrono::NaiveTime, bool)> = candidates
-            .iter()
-            .map(|c| (c.day_offset, c.scheduled, c.is_train))
-            .collect();
-        // A leg that names its own earliest time keeps nearest-to-now (an
-        // already-departed candidate is a legitimate answer there -- the
-        // sweep may just be running behind the window the user chose). A leg
-        // with NO lower bound instead takes the next candidate still
-        // upcoming, so "any train" can never resolve to one that has already
-        // left. See `decision::commit_check_window`.
-        // Trains first: a bus or ferry is timetable-only (no live alerts),
-        // so it is chosen only when no train fits the leg at all.
-        let winner_idx = if window.names_an_earliest_time() {
-            decision::pick_preferring_trains(&day_offset_times, |times| {
-                decision::pick_nearest_to_now_candidate(times, now_local)
-            })
-        } else {
-            decision::pick_preferring_trains(&day_offset_times, |times| {
-                decision::pick_next_upcoming_candidate(times, now_local)
-            })
-        };
-        let Some(winner_idx) = winner_idx else {
-            // Only reachable for an open-ended leg whose every candidate has
-            // already departed (nearest-to-now is `None` for an empty slice
-            // alone, already excluded above). Deliberately silent: candidates
-            // DO exist for this route today, so this is not the
-            // "no service found" case either -- there is simply nothing left
-            // to board today, and nothing worth pushing about.
-            tracing::debug!(
-                journey_leg_id = leg.journey_leg_id,
-                candidates = candidates.len(),
-                "every candidate for this open-ended leg has already departed; leaving it \
-                 unmatched rather than committing it to a train that has left"
-            );
-            continue;
-        };
-        let train_uid = &candidates[winner_idx].train_uid;
-
-        // Enriching find-or-create, NOT the bare one: a bare `trains` row
-        // leaves `origin_crs`/`destination_crs`/`scheduled_departure` NULL,
-        // which `create_subscription_for_train` then copies (as NULLs) into
-        // the new subscription's own `pin_*` columns -- and with
-        // `pin_destination_crs` NULL, `skip_check::leg_is_skipped` has no
-        // Darwin departure to match against, so station-skip detection could
-        // never fire for an auto-committed leg at all. This is the
-        // auto-commit path's counterpart to the enrichment the MANUAL pick
-        // route already runs (`api::routes::journeys::post_leg_train` ->
-        // `routes::train::enrich_shared_train`); see
-        // `queries::find_or_create_train_with_cif_schedule` for why the
-        // notifier does the CIF half itself rather than reaching into that
-        // (unreachable, api-crate) function.
-        let trains_id =
-            queries::find_or_create_train_with_cif_schedule(pool, train_uid, leg.service_date)
-                .await?;
-        // Subscribe-and-commit as ONE transaction: on the no-op path (the
-        // user picked a train by hand at the same moment) the subscription
-        // this would otherwise have left behind is rolled back with it,
-        // instead of lingering and pushing notifications for a train they
-        // never chose. See `queries::auto_commit_leg_to_train`.
-        if queries::auto_commit_leg_to_train(pool, leg.journey_leg_id, trains_id, &leg.user_id)
-            .await?
-            .is_some()
-        {
-            tracing::info!(
-                journey_leg_id = leg.journey_leg_id,
-                train_uid,
-                "auto-committed leg to its chosen candidate"
-            );
-        } else {
-            tracing::warn!(
-                journey_leg_id = leg.journey_leg_id,
-                "leg was committed by a concurrent actor before this tick finished; rolled back \
-             the subscription created for it rather than orphaning it"
-            );
-        }
+        commit_check_leg(pool, queue, &leg, now, auto_commit_lead_minutes)
+            .await
+            .or_else(|err| failures.next_leg(err, "commit-check", leg.journey_leg_id))?;
     }
 
     // --- Stage 2b: regular journeys the api's plan sweep found no way for ---
-    notify_no_service_target_legs(pool, queue, now, today, auto_commit_lead_minutes).await?;
+    notify_no_service_target_legs(
+        pool,
+        queue,
+        now,
+        today,
+        auto_commit_lead_minutes,
+        &mut failures,
+    )
+    .await?;
 
     // --- Stage 3: remind 'manual' legs to pick a train ---
-    remind_manual_legs(pool, queue, now, today, auto_commit_lead_minutes).await
+    remind_manual_legs(
+        pool,
+        queue,
+        now,
+        today,
+        auto_commit_lead_minutes,
+        &mut failures,
+    )
+    .await?;
+    failures.finish()
+}
+
+/// Stage 2 of [`run_template_sweep_cycle`] for one leg: commits it to a
+/// train once it is due, or says that there is none.
+async fn commit_check_leg(
+    pool: &PgPool,
+    queue: &Queue,
+    leg: &queries::CommitCheckLeg,
+    now: DateTime<Utc>,
+    lead_minutes: i64,
+) -> anyhow::Result<()> {
+    // A template leg is allowed to carry no time window at all (see
+    // `api::data::journey_templates::validate_template_leg`'s own doc
+    // comment) -- `unmatched_auto_legs_for_commit_check` does not filter
+    // such a leg out, so any subset of the four bounds can be `None`
+    // here. `decision::commit_check_window` classifies that subset;
+    // read its doc comment for the "due from midnight, so committed to
+    // an overnight train at the first tick after midnight" bug that
+    // replaced `unwrap_or(NaiveTime::MIN)` with this.
+    let window = decision::commit_check_window(
+        leg.depart_after,
+        leg.depart_before,
+        leg.arrive_after,
+        leg.arrive_before,
+    );
+    // Fully open: no stated time, so nothing to pick against but the
+    // clock, and the first hourly tick of the day would commit it to
+    // the first train of the day (DS-375). Left unmatched instead, as
+    // if the template were 'manual'; the website asks for a time, and
+    // the api refuses 'auto' for such a leg from now on.
+    let Some(bound) = window.due_check_bound() else {
+        return Ok(());
+    };
+    let Some(due_bound_utc) = london_to_utc(leg.service_date.and_time(bound)) else {
+        return Ok(()); // nonexistent local time (spring-forward gap) -- best-effort, skip this tick
+    };
+    if !decision::is_due_for_commit_check(now, due_bound_utc, lead_minutes) {
+        return Ok(());
+    }
+
+    let candidates = queries::schedule_candidates_for_leg(
+        pool,
+        &leg.origin_crs,
+        &leg.destination_crs,
+        leg.service_date,
+        leg.depart_after,
+        leg.depart_before,
+        leg.arrive_after,
+        leg.arrive_before,
+    )
+    .await?;
+
+    if candidates.is_empty() {
+        // "No service was found" is only honest if we actually HAVE
+        // today's timetable. Zero candidates against an unpublished day
+        // (a fresh environment, a schedule-reference outage, a late CIF
+        // delivery) is indistinguishable at this point from zero
+        // candidates against a real, complete timetable -- and this
+        // notification fires AT MOST ONCE per leg, ever
+        // (`decide_unmatched_notification`), so a false one sent now
+        // permanently silences the genuine one a real problem would
+        // warrant later this morning. Same "an empty result set can't
+        // tell you which of the two it is, so probe the day" reasoning
+        // `api::data::queries::schedule_destination_departures_published_for`
+        // already encodes for its own 404-versus-`200 []` split.
+        if !queries::schedule_published_for(pool, leg.service_date).await? {
+            tracing::info!(
+                journey_leg_id = leg.journey_leg_id,
+                service_date = %leg.service_date,
+                "no schedule published for this leg's service date yet; deferring the \
+                 no-service-found determination to a later tick rather than notifying"
+            );
+            return Ok(());
+        }
+        // The owner turned "needs attention" pushes off (DS-153).
+        if !leg.notify_attention {
+            return Ok(());
+        }
+        let already_notified =
+            queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
+                .await?
+                .unwrap_or(false);
+        if decision::decide_unmatched_notification(already_notified)
+            != decision::NotifyDecision::NotifyNow
+        {
+            return Ok(());
+        }
+        enqueue_needs_attention(pool, queue, leg, now).await?;
+        return Ok(());
+    }
+
+    let now_local = common::zone::london_time(now);
+    // `(day_offset, scheduled)` per candidate, not bare `scheduled` --
+    // `now_local` is always day_offset 0 here (this leg's
+    // `service_date` is `today`, by the `unmatched_auto_legs_for_commit_check`
+    // query's own scoping), so a genuine overnight candidate whose
+    // `day_offset` regressed past midnight before reaching this leg's
+    // origin must still compare correctly against it. See
+    // `decision::pick_nearest_to_now_candidate`'s own doc comment.
+    let day_offset_times: Vec<(u8, chrono::NaiveTime, bool)> = candidates
+        .iter()
+        .map(|c| (c.day_offset, c.scheduled, c.is_train))
+        .collect();
+    // A leg that names its own earliest time keeps nearest-to-now (an
+    // already-departed candidate is a legitimate answer there -- the
+    // sweep may just be running behind the window the user chose). A leg
+    // with NO lower bound instead takes the next candidate still
+    // upcoming, so "any train" can never resolve to one that has already
+    // left. See `decision::commit_check_window`.
+    // Trains first: a bus or ferry is timetable-only (no live alerts),
+    // so it is chosen only when no train fits the leg at all.
+    let winner_idx = if window.names_an_earliest_time() {
+        decision::pick_preferring_trains(&day_offset_times, |times| {
+            decision::pick_nearest_to_now_candidate(times, now_local)
+        })
+    } else {
+        decision::pick_preferring_trains(&day_offset_times, |times| {
+            decision::pick_next_upcoming_candidate(times, now_local)
+        })
+    };
+    let Some(winner_idx) = winner_idx else {
+        // Only reachable for an open-ended leg whose every candidate has
+        // already departed (nearest-to-now is `None` for an empty slice
+        // alone, already excluded above). Deliberately silent: candidates
+        // DO exist for this route today, so this is not the
+        // "no service found" case either -- there is simply nothing left
+        // to board today, and nothing worth pushing about.
+        tracing::debug!(
+            journey_leg_id = leg.journey_leg_id,
+            candidates = candidates.len(),
+            "every candidate for this open-ended leg has already departed; leaving it \
+             unmatched rather than committing it to a train that has left"
+        );
+        return Ok(());
+    };
+    let train_uid = &candidates[winner_idx].train_uid;
+
+    // Enriching find-or-create, NOT the bare one: a bare `trains` row
+    // leaves `origin_crs`/`destination_crs`/`scheduled_departure` NULL,
+    // which `create_subscription_for_train` then copies (as NULLs) into
+    // the new subscription's own `pin_*` columns -- and with
+    // `pin_destination_crs` NULL, `skip_check::leg_is_skipped` has no
+    // Darwin departure to match against, so station-skip detection could
+    // never fire for an auto-committed leg at all. This is the
+    // auto-commit path's counterpart to the enrichment the MANUAL pick
+    // route already runs (`api::routes::journeys::post_leg_train` ->
+    // `routes::train::enrich_shared_train`); see
+    // `queries::find_or_create_train_with_cif_schedule` for why the
+    // notifier does the CIF half itself rather than reaching into that
+    // (unreachable, api-crate) function.
+    let trains_id =
+        queries::find_or_create_train_with_cif_schedule(pool, train_uid, leg.service_date).await?;
+    // Subscribe-and-commit as ONE transaction: on the no-op path (the
+    // user picked a train by hand at the same moment) the subscription
+    // this would otherwise have left behind is rolled back with it,
+    // instead of lingering and pushing notifications for a train they
+    // never chose. See `queries::auto_commit_leg_to_train`.
+    if queries::auto_commit_leg_to_train(pool, leg.journey_leg_id, trains_id, &leg.user_id)
+        .await?
+        .is_some()
+    {
+        tracing::info!(
+            journey_leg_id = leg.journey_leg_id,
+            train_uid,
+            "auto-committed leg to its chosen candidate"
+        );
+    } else {
+        tracing::warn!(
+            journey_leg_id = leg.journey_leg_id,
+            "leg was committed by a concurrent actor before this tick finished; rolled back \
+         the subscription created for it rather than orphaning it"
+        );
+    }
+    Ok(())
 }
 
 /// "Your regular journey needs attention" for one leg, once (the caller
@@ -1513,37 +1545,52 @@ async fn notify_no_service_target_legs(
     now: DateTime<Utc>,
     today: chrono::NaiveDate,
     lead_minutes: i64,
+    failures: &mut LegFailures,
 ) -> anyhow::Result<()> {
     for leg in queries::no_service_target_legs(pool, today).await? {
-        if !leg.notify_attention {
-            continue;
-        }
-        let window = decision::commit_check_window(
-            leg.depart_after,
-            leg.depart_before,
-            leg.arrive_after,
-            leg.arrive_before,
-        );
-        let Some(bound) = window.due_check_bound() else {
-            continue;
-        };
-        let Some(due_bound_utc) = london_to_utc(leg.service_date.and_time(bound)) else {
-            continue;
-        };
-        if !decision::is_due_for_commit_check(now, due_bound_utc, lead_minutes) {
-            continue;
-        }
-        let already_notified =
-            queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
-                .await?
-                .unwrap_or(false);
-        if decision::decide_unmatched_notification(already_notified)
-            != decision::NotifyDecision::NotifyNow
-        {
-            continue;
-        }
-        enqueue_needs_attention(pool, queue, &leg, now).await?;
+        notify_no_service_leg(pool, queue, &leg, now, lead_minutes)
+            .await
+            .or_else(|err| failures.next_leg(err, "needs attention", leg.journey_leg_id))?;
     }
+    Ok(())
+}
+
+/// [`notify_no_service_target_legs`] for one leg.
+async fn notify_no_service_leg(
+    pool: &PgPool,
+    queue: &Queue,
+    leg: &queries::CommitCheckLeg,
+    now: DateTime<Utc>,
+    lead_minutes: i64,
+) -> anyhow::Result<()> {
+    if !leg.notify_attention {
+        return Ok(());
+    }
+    let window = decision::commit_check_window(
+        leg.depart_after,
+        leg.depart_before,
+        leg.arrive_after,
+        leg.arrive_before,
+    );
+    let Some(bound) = window.due_check_bound() else {
+        return Ok(());
+    };
+    let Some(due_bound_utc) = london_to_utc(leg.service_date.and_time(bound)) else {
+        return Ok(());
+    };
+    if !decision::is_due_for_commit_check(now, due_bound_utc, lead_minutes) {
+        return Ok(());
+    }
+    let already_notified =
+        queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
+            .await?
+            .unwrap_or(false);
+    if decision::decide_unmatched_notification(already_notified)
+        != decision::NotifyDecision::NotifyNow
+    {
+        return Ok(());
+    }
+    enqueue_needs_attention(pool, queue, leg, now).await?;
     Ok(())
 }
 
@@ -1552,7 +1599,11 @@ async fn notify_no_service_target_legs(
 /// is the idempotency key (one occurrence per template and date) and
 /// honours the skip tombstones, so a second tick, or the same date minted
 /// in the evening and again the next morning, mints nothing new.
-async fn mint_due_occurrences(pool: &PgPool, date: chrono::NaiveDate) -> anyhow::Result<()> {
+async fn mint_due_occurrences(
+    pool: &PgPool,
+    date: chrono::NaiveDate,
+    failures: &mut LegFailures,
+) -> anyhow::Result<()> {
     for template in queries::due_templates_for(pool, date).await? {
         match queries::materialize_due_template_occurrence(
             pool,
@@ -1571,7 +1622,12 @@ async fn mint_due_occurrences(pool: &PgPool, date: chrono::NaiveDate) -> anyhow:
                 );
             }
             Ok(None) => {} // already materialized, skipped, or paused
+            Err(err) if queries::is_lock_timeout(&err) => {
+                tracing::warn!(template_id = template.id, service_date = %date, "something else holds the template's owner, as an account deletion does; will retry the occurrence next cycle");
+            }
+            Err(err) if leg_failures::database_failed(&err) => return Err(err),
             Err(err) => {
+                failures.count();
                 tracing::error!(error = format!("{err:#}"), template_id = template.id, service_date = %date, "failed to materialize template occurrence; will retry next cycle");
             }
         }
@@ -1600,75 +1656,85 @@ async fn remind_manual_legs(
     now: DateTime<Utc>,
     today: chrono::NaiveDate,
     lead_minutes: i64,
+    failures: &mut LegFailures,
 ) -> anyhow::Result<()> {
     for leg in queries::unmatched_manual_legs_for_reminder(pool, today).await? {
-        // No way there today: stage 2b's "needs attention" is the push.
-        if !leg.notify_attention || leg.regular_plan_status.as_deref() == Some("no_service") {
-            continue;
-        }
-        let window = decision::commit_check_window(
+        remind_manual_leg(pool, queue, &leg, now, lead_minutes)
+            .await
+            .or_else(|err| failures.next_leg(err, "pick reminder", leg.journey_leg_id))?;
+    }
+    Ok(())
+}
+
+/// [`remind_manual_legs`] for one leg.
+async fn remind_manual_leg(
+    pool: &PgPool,
+    queue: &Queue,
+    leg: &queries::CommitCheckLeg,
+    now: DateTime<Utc>,
+    lead_minutes: i64,
+) -> anyhow::Result<()> {
+    // No way there today: stage 2b's "needs attention" is the push.
+    if !leg.notify_attention || leg.regular_plan_status.as_deref() == Some("no_service") {
+        return Ok(());
+    }
+    let window = decision::commit_check_window(
+        leg.depart_after,
+        leg.depart_before,
+        leg.arrive_after,
+        leg.arrive_before,
+    );
+    let (Some(first), Some(last)) = (
+        window.due_check_bound(),
+        decision::latest_stated_time(
             leg.depart_after,
             leg.depart_before,
             leg.arrive_after,
             leg.arrive_before,
-        );
-        let (Some(first), Some(last)) = (
-            window.due_check_bound(),
-            decision::latest_stated_time(
-                leg.depart_after,
-                leg.depart_before,
-                leg.arrive_after,
-                leg.arrive_before,
-            ),
-        ) else {
-            continue;
-        };
-        let (Some(first_utc), Some(last_utc)) = (
-            london_to_utc(leg.service_date.and_time(first)),
-            london_to_utc(leg.service_date.and_time(last)),
-        ) else {
-            continue; // a spring-forward gap: best effort, as stage 2
-        };
-        let already_notified =
-            queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
-                .await?
-                .unwrap_or(false);
-        if decision::decide_template_reminder(
-            now,
-            first_utc,
-            last_utc,
-            lead_minutes,
-            already_notified,
-        ) != decision::NotifyDecision::NotifyNow
-        {
-            continue;
-        }
-        let route = push_route(
-            Some(&leg.origin_crs),
-            leg.origin_name.as_deref(),
-            Some(&leg.destination_crs),
-            leg.destination_name.as_deref(),
-        )
-        .unwrap_or_default();
-        let payload = NotificationPayload {
-            title: "Pick today's train".to_string(),
-            body: pick_reminder_body(&route, &leg),
-            url: pick_reminder_url(&leg.journey_public_id, leg.has_usual_itinerary),
-            tag: push_ids::leg_unmatched_tag(&leg.journey_leg_public_id),
-            renotify: false,
-        };
-        enqueue_push(
-            pool,
-            queue,
-            &leg.user_id,
-            payload,
-            Delivered::Unmatched {
-                journey_leg_id: leg.journey_leg_id,
-            },
-            now,
-        )
-        .await?;
+        ),
+    ) else {
+        return Ok(());
+    };
+    let (Some(first_utc), Some(last_utc)) = (
+        london_to_utc(leg.service_date.and_time(first)),
+        london_to_utc(leg.service_date.and_time(last)),
+    ) else {
+        return Ok(()); // a spring-forward gap: best effort, as stage 2
+    };
+    let already_notified =
+        queries::unmatched_notification_state(pool, &leg.user_id, leg.journey_leg_id)
+            .await?
+            .unwrap_or(false);
+    if decision::decide_template_reminder(now, first_utc, last_utc, lead_minutes, already_notified)
+        != decision::NotifyDecision::NotifyNow
+    {
+        return Ok(());
     }
+    let route = push_route(
+        Some(&leg.origin_crs),
+        leg.origin_name.as_deref(),
+        Some(&leg.destination_crs),
+        leg.destination_name.as_deref(),
+    )
+    .unwrap_or_default();
+    let payload = NotificationPayload {
+        title: "Pick today's train".to_string(),
+        body: pick_reminder_body(&route, leg),
+        url: pick_reminder_url(&leg.journey_public_id, leg.has_usual_itinerary),
+        tag: push_ids::leg_unmatched_tag(&leg.journey_leg_public_id),
+        renotify: false,
+    };
+    enqueue_push(
+        pool,
+        queue,
+        &leg.user_id,
+        payload,
+        Delivered::Unmatched {
+            journey_leg_id: leg.journey_leg_id,
+        },
+        now,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1776,6 +1842,25 @@ mod drain_support {
                 prune_after_timeouts: 3,
             },
         )
+    }
+
+    /// Waits until `count` other connections to this database wait for a lock.
+    pub(crate) async fn wait_for_lock_waiters(pool: &PgPool, count: i64) {
+        for _ in 0..200 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND datname = current_database() \
+                   AND pid <> pg_backend_pid()",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read pg_stat_activity");
+            if waiting >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("nothing waited");
     }
 
     pub(crate) async fn drain(queue: Queue) {
@@ -3203,6 +3288,88 @@ mod sweep_cycle_tests {
         .await
         .expect("read reminder state")
         .flatten()
+    }
+
+    /// DS-1213: an account deleted while the sweep runs costs nobody else
+    /// their train or their reminder, and one that only holds its row is
+    /// tried again next time.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn an_account_deleted_mid_sweep_stops_nobody_elses_legs() {
+        const GONE: &str = "TEST-SWEEP-GONE-USER";
+        const COMMITS: &str = "TEST-SWEEP-GONE-COMMITS-USER";
+        const REMINDED: &str = "TEST-SWEEP-GONE-REMINDED-USER";
+        let pool = connect().await;
+        let today = today_london();
+        let after = chrono::NaiveTime::from_hms_opt(8, 0, 0);
+        let before = chrono::NaiveTime::from_hms_opt(8, 10, 0);
+        for user_id in [GONE, COMMITS, REMINDED] {
+            cleanup_user(&pool, user_id).await;
+            seed_user(&pool, user_id).await;
+        }
+        let gone = seed_auto_template(&pool, GONE, "Gone", today, after, before).await;
+        let lock_account = async || {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(GONE)
+                .execute(&mut *tx)
+                .await
+                .expect("hold the user");
+            tx
+        };
+
+        // 05:00: the mint runs out of attempts, which is only a warning.
+        let held = lock_account().await;
+        let (log, guard) = test_log::Log::capture();
+        sweep_and_drain(&pool, london_now(today, 5, 0), 120)
+            .await
+            .expect("sweep with the user held");
+        drop(guard);
+        let log = log.text();
+        assert!(
+            log.contains("will retry the occurrence next cycle"),
+            "{log}"
+        );
+        assert!(!log.contains("failed to materialize"), "{log}");
+        held.rollback().await.expect("let the user go");
+
+        // Minted one at a time, so the leg to fail is listed first.
+        sweep_and_drain(&pool, london_now(today, 5, 0), 120)
+            .await
+            .expect("mint at 05:00");
+        let commits = seed_auto_template(&pool, COMMITS, "Commits", today, after, before).await;
+        let reminded = seed_manual_template(&pool, REMINDED, today, after, before).await;
+        sweep_and_drain(&pool, london_now(today, 5, 0), 120)
+            .await
+            .expect("mint at 05:00");
+        seed_departure(&pool, today, "TEST-SWEEP-GONE-0805", 8, 5).await;
+
+        // 07:00: the account goes while its leg's train is being saved.
+        let mut deletion = lock_account().await;
+        let (log, guard) = test_log::Log::capture();
+        let (swept, ()) = tokio::join!(
+            sweep_and_drain(&pool, london_now(today, 7, 0), 120),
+            async {
+                wait_for_lock_waiters(&pool, 1).await;
+                sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(GONE)
+                    .execute(&mut *deletion)
+                    .await
+                    .expect("delete the account");
+                deletion.commit().await.expect("commit the deletion");
+            }
+        );
+        drop(guard);
+        swept.expect("one gone account is not a failed cycle");
+        assert!(log.text().contains("skipping it"), "{}", log.text());
+        let (_, match_mode, _) = template_leg_state(&pool, commits).await;
+        assert_eq!(match_mode, "auto");
+        let (leg_id, _, _) = template_leg_state(&pool, reminded).await;
+        assert!(reminded_at(&pool, REMINDED, leg_id).await.is_some());
+
+        for (user_id, template_id) in [(GONE, gone), (COMMITS, commits), (REMINDED, reminded)] {
+            cleanup_template_fixture(&pool, user_id, template_id).await;
+        }
     }
 
     fn reminder_leg(
