@@ -2290,7 +2290,53 @@ static TEMPLATE_LEGS_FOR_DATE_SQL: std::sync::LazyLock<String> = std::sync::Lazy
 /// from the earlier `due_templates_for` listing, so a concurrent edit could
 /// mint a journey mixing the old name with new legs, and a template paused
 /// or deleted after the listing was still minted.
+///
+/// **Account deletion (DS-1213)** holds the user's row while it deletes
+/// their templates, and the journey's insert needs that row (its foreign
+/// key) while this holds the template. The other order isn't open to this
+/// role: `FOR KEY SHARE` on `users` needs a grant, and an insert checks the
+/// template's foreign key before the user's. So the insert waits for the
+/// user for [`MINT_USER_WAIT`] only, well under the second after which
+/// Postgres looks for a deadlock, then gives everything back and starts
+/// again. By then the account and its template are gone (`Ok(None)`), or the
+/// deletion was rolled back and the occurrence is minted. Still held after
+/// [`MINT_ATTEMPTS`], it is an error ([`is_lock_timeout`]), and the next
+/// cycle tries again.
+/// Nothing of an attempt that gave up is ever committed, and each checks
+/// everything again under the lock.
 pub(crate) async fn materialize_due_template_occurrence(
+    pool: &PgPool,
+    template_id: i64,
+    user_id: &str,
+    today: chrono::NaiveDate,
+) -> anyhow::Result<Option<i64>> {
+    let mut attempt = 1;
+    loop {
+        match mint_occurrence(pool, template_id, user_id, today).await {
+            Err(err) if attempt < MINT_ATTEMPTS && is_lock_timeout(&err) => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+/// How long a mint waits for the user's row, as Postgres reads it.
+const MINT_USER_WAIT: &str = "200ms";
+/// How often a mint is tried when the user's row stays held.
+const MINT_ATTEMPTS: u32 = 3;
+
+/// Whether a wait for a lock passed `lock_timeout` (SQLSTATE 55P03,
+/// `lock_not_available`).
+pub(crate) fn is_lock_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03")
+        )
+    })
+}
+
+/// One attempt of [`materialize_due_template_occurrence`].
+async fn mint_occurrence(
     pool: &PgPool,
     template_id: i64,
     user_id: &str,
@@ -2339,6 +2385,10 @@ pub(crate) async fn materialize_due_template_occurrence(
         return Ok(None);
     }
 
+    // For the user's row; the template's was waited for without a limit.
+    sqlx::query(&format!("SET LOCAL lock_timeout = '{MINT_USER_WAIT}'"))
+        .execute(&mut *tx)
+        .await?;
     let journey_id: Option<i64> = sqlx::query_scalar(
         // The occurrence keeps its own copy of the station buffer (regular
         // journeys §5.1): a later change to the template doesn't move a
@@ -8065,6 +8115,128 @@ mod sweep_tests {
             .execute(&pool)
             .await
             .ok();
+        cleanup_user(&pool, user_id).await;
+    }
+
+    /// A template of `user_id`'s that runs every day, with one leg.
+    async fn seed_daily_template(pool: &PgPool, user_id: &str) -> i64 {
+        let template_id: i64 = sqlx::query_scalar(
+            "INSERT INTO journey_templates (user_id, days_of_week) VALUES ($1, 127) RETURNING id",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("seed journey_templates row");
+        sqlx::query(
+            "INSERT INTO journey_template_legs (template_id, leg_order, origin_crs, destination_crs) \
+             VALUES ($1, 1, 'RDG', 'WOK')",
+        )
+        .bind(template_id)
+        .execute(pool)
+        .await
+        .expect("seed journey_template_legs row");
+        template_id
+    }
+
+    async fn journeys_of(pool: &PgPool, user_id: &str) -> Vec<i64> {
+        sqlx::query_scalar("SELECT id FROM journeys WHERE user_id = $1 ORDER BY id")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await
+            .expect("read journeys")
+    }
+
+    /// DS-1213: a mint that meets an account deletion gives way to it, and
+    /// mints after all when the deletion is rolled back.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn a_mint_gives_way_to_an_account_deletion() {
+        let pool = connect().await;
+        let user_id = "TEST-SWEEP-DELETION-USER";
+        let today: chrono::NaiveDate = "2026-09-23".parse().unwrap();
+        for deleted in [false, true] {
+            cleanup_user(&pool, user_id).await;
+            seed_user(&pool, user_id).await;
+            let template_id = seed_daily_template(&pool, user_id).await;
+            // As the api's `account::delete_account` does, step by step.
+            let mut tx = pool.begin().await.expect("begin the deletion");
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .expect("lock the user");
+            let (minted, ()) = tokio::join!(
+                materialize_due_template_occurrence(&pool, template_id, user_id, today),
+                async {
+                    crate::drain_support::wait_for_lock_waiters(&pool, 1).await;
+                    if deleted {
+                        sqlx::query("DELETE FROM users WHERE id = $1")
+                            .bind(user_id)
+                            .execute(&mut *tx)
+                            .await
+                            .expect("the deletion is not the one to give way");
+                        tx.commit().await.expect("commit the deletion");
+                    } else {
+                        // Past the first attempt's wait.
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        tx.rollback().await.expect("roll the deletion back");
+                    }
+                }
+            );
+            let minted = minted.expect("not an error");
+            let expected: Vec<i64> = minted.into_iter().collect();
+            assert_eq!(minted.is_none(), deleted);
+            assert_eq!(journeys_of(&pool, user_id).await, expected);
+        }
+    }
+
+    /// Two notifiers and the api's "Run now" at the same moment: whoever is
+    /// first makes the day's occurrence, and no mint makes another.
+    #[tokio::test]
+    #[ignore = "requires a live database: DATABASE_URL"]
+    async fn two_mints_and_a_run_now_at_once_make_one_occurrence() {
+        let pool = connect().await;
+        let user_id = "TEST-SWEEP-AT-ONCE-USER";
+        let today: chrono::NaiveDate = "2026-09-23".parse().unwrap();
+        for run_now in [false, true] {
+            cleanup_user(&pool, user_id).await;
+            seed_user(&pool, user_id).await;
+            let template_id = seed_daily_template(&pool, user_id).await;
+            // As the api's `materialize_template` does, step by step.
+            let mut tx = pool.begin().await.expect("begin Run now");
+            sqlx::query("SELECT id FROM journey_templates WHERE id = $1 FOR UPDATE")
+                .bind(template_id)
+                .execute(&mut *tx)
+                .await
+                .expect("lock the template");
+            let mint = || materialize_due_template_occurrence(&pool, template_id, user_id, today);
+            let (one, two, ()) = tokio::join!(mint(), mint(), async {
+                crate::drain_support::wait_for_lock_waiters(&pool, 2).await;
+                // The wait for the template has no limit.
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                if run_now {
+                    sqlx::query(
+                        "WITH j AS (INSERT INTO journeys (user_id, source_template_id) \
+                                    VALUES ($1, $2) RETURNING id) \
+                         INSERT INTO journey_legs (journey_id, leg_order, service_date, match_mode) \
+                         SELECT id, 1, $3, 'unmatched' FROM j",
+                    )
+                    .bind(user_id)
+                    .bind(template_id)
+                    .bind(today)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("make the occurrence");
+                }
+                tx.commit().await.expect("commit Run now");
+            });
+            let minted: Vec<i64> = [one, two]
+                .into_iter()
+                .filter_map(|minted| minted.expect("not an error"))
+                .collect();
+            assert_eq!(minted.len(), usize::from(!run_now));
+            assert_eq!(journeys_of(&pool, user_id).await.len(), 1);
+        }
         cleanup_user(&pool, user_id).await;
     }
 
