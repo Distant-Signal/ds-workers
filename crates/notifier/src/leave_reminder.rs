@@ -654,7 +654,8 @@ async fn summary_rows(
          JOIN LATERAL ({leave_by}) lb ON TRUE \
          LEFT JOIN LATERAL ( \
              SELECT COALESCE(jl.destination_crs, ts.pin_destination_crs) AS destination_crs, \
-                    CASE WHEN jl.origin_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
+                    CASE WHEN jl.transit_mode IN ('walk', 'transfer') \
+                           AND jl.origin_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
                            AND jl.destination_place ~ '^.+ [(][A-Z]{{3}}[)]$' \
                            AND jl.origin_place <> jl.destination_place \
                            AND left(jl.origin_place, -6) = left(jl.destination_place, -6) \
@@ -1517,18 +1518,22 @@ mod tests {
 
         // A walk between two codes of one station, saved with a code after
         // each name, is named by the station alone (DS-1267); a place that
-        // only ends like one is whole.
-        for (from, to, named) in [
-            ("Anytown (ZXK)", "Anytown (ZXL)", "Anytown"),
-            ("Home", "Depot (ABC)", "Depot (ABC)"),
+        // only ends like one is whole, as is a ride's.
+        for (mode, from, to, named) in [
+            ("walk", "Anytown (ZXK)", "Anytown (ZXL)", "Anytown"),
+            ("transfer", "Anytown (ZXK)", "Anytown (ZXL)", "Anytown"),
+            ("metro", "Anytown (ZXK)", "Anytown (ZXL)", "Anytown (ZXL)"),
+            ("walk", "Home", "Depot (ABC)", "Depot (ABC)"),
         ] {
             sqlx::query(
-                "UPDATE journey_legs SET origin_place = $2, destination_place = $3 \
+                "UPDATE journey_legs SET origin_place = $2, destination_place = $3, \
+                                         transit_mode = $4 \
                  WHERE journey_id IN (SELECT id FROM journeys WHERE user_id = $1)",
             )
             .bind(USER)
             .bind(from)
             .bind(to)
+            .bind(mode)
             .execute(&pool)
             .await
             .unwrap();
