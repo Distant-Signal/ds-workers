@@ -1599,7 +1599,7 @@ fn no_trains_body(leg: &queries::CommitCheckLeg, none: &queries::NoTrains) -> Op
     };
     let time = none.target_time.format("%H:%M");
     let limits = if none.limited {
-        " We kept to your route and operator choices."
+        " We kept to your limits on route, operators and changes."
     } else {
         ""
     };
@@ -3602,7 +3602,7 @@ mod sweep_cycle_tests {
         assert_eq!(
             body(reason("depart_after", true), false),
             "We found no trains from Woking to London Waterloo today that leave after 09:00. \
-             We kept to your route and operator choices. Tap to see your journey."
+             We kept to your limits on route, operators and changes. Tap to see your journey."
         );
         let neutral = "We couldn't plan your journey today. Tap to pick a train for Woking to \
                        Clapham Junction.";

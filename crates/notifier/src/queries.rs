@@ -2623,7 +2623,7 @@ pub(crate) struct NoTrains {
     /// `depart_after` or `arrive_by`, on the day itself.
     pub target_kind: String,
     pub target_time: chrono::NaiveTime,
-    /// It kept to the regular journey's route and operator choices.
+    /// It kept to the regular journey's limits on route, operators or changes.
     #[serde(default)]
     pub limited: bool,
 }
