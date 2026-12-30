@@ -756,17 +756,17 @@ pub(crate) async fn archive_and_prune_trains(
 /// The two-tier retention predicate over `trains t`. Binds: `$1` untracked
 /// days, `$2` tracked days, `$4` the smaller of the two (a plain range on
 /// `service_date` the planner can use; the OR alone cannot be), `$5` the
-/// journey hold's hard bound in days. The tracked branch also requires the
-/// journey hold (`queries::trains_snapshot_guard`): a row with a journey
-/// leg bound to it stays until that bound.
+/// journey hold's hard bound in days. Both branches also require the
+/// journey hold (`queries::trains_snapshot_guard`): a train in any version of
+/// a journey stays until that bound, tracked or not.
 fn trains_eligible() -> String {
     format!(
         "t.service_date < CURRENT_DATE - ($4 || ' days')::interval \
          AND ((t.service_date < CURRENT_DATE - ($1 || ' days')::interval \
                AND NOT EXISTS (SELECT 1 FROM train_subscriptions s WHERE s.trains_id = t.id)) \
            OR (t.service_date < CURRENT_DATE - ($2 || ' days')::interval \
-               AND EXISTS (SELECT 1 FROM train_subscriptions s WHERE s.trains_id = t.id) \
-               AND {}))",
+               AND EXISTS (SELECT 1 FROM train_subscriptions s WHERE s.trains_id = t.id))) \
+         AND {}",
         crate::queries::trains_snapshot_guard(5)
     )
 }
@@ -1425,6 +1425,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining(&pool, &ids[..1]).await, (1, 2, 1));
+
+        // Nor does moving the person to another train: an earlier version still
+        // has this one, though nobody tracks it any more (DS-1371).
+        sqlx::query(
+            "WITH r AS (INSERT INTO journey_revisions (journey_id, revision_no, reason, actor) \
+                        VALUES ($1, 1, 'booked', 'owner') RETURNING id) \
+             INSERT INTO journey_revision_legs \
+                 (revision_id, position, kind, train_uid, service_date, trains_id) \
+             SELECT r.id, 1, 'train', t.train_uid, t.service_date, t.id \
+             FROM r, trains t WHERE t.id = $2",
+        )
+        .bind(journey_id)
+        .bind(ids[0])
+        .execute(&owner)
+        .await
+        .unwrap();
+        for (sql, id) in [
+            ("DELETE FROM journey_legs WHERE journey_id = $1", journey_id),
+            ("DELETE FROM train_subscriptions WHERE id = $1", sub_id),
+        ] {
+            sqlx::query(sql).bind(id).execute(&owner).await.unwrap();
+        }
+        archive_and_prune_trains(&pool, &a, 30, 14, 600, 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining(&pool, &ids[..1]).await,
+            (1, 2, 1),
+            "an earlier version's train is held although it is untracked"
+        );
+
         sqlx::query("DELETE FROM journeys WHERE id = $1")
             .bind(journey_id)
             .execute(&owner)

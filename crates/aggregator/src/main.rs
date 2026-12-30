@@ -311,8 +311,8 @@ async fn retention_loop(
     }
 }
 
-/// Logs and counts what the trains journey hold keeps (trains a
-/// journey leg is bound to) and what its hard bound is about to prune anyway.
+/// Logs and counts what the trains journey hold keeps (trains in any
+/// version of a journey) and what its hard bound is about to prune anyway.
 /// Runs before the trains prune so `forced` is what that prune will take.
 /// A failure here is logged and leaves the prune to run (and fail the same
 /// way if the grant is missing).
@@ -346,7 +346,7 @@ async fn report_trains_snapshot_guard(
             held = counts.held,
             guard_max_days = trains_snapshot_guard_max_days,
             retention_days = trains_retention_days,
-            "trains past retention kept because a journey leg is still bound to them"
+            "trains past retention kept because a version of a journey still has them"
         );
     }
     if counts.forced > 0 {
@@ -357,14 +357,14 @@ async fn report_trains_snapshot_guard(
         tracing::warn!(
             forced = counts.forced,
             guard_max_days = trains_snapshot_guard_max_days,
-            "trains past TRAINS_SNAPSHOT_GUARD_MAX_DAYS are being pruned with a journey leg \
-             still bound to them (the leg loses its train); is the api's journey retention stuck?"
+            "trains past TRAINS_SNAPSHOT_GUARD_MAX_DAYS are being pruned while a version \
+             of a journey still has them (the journey loses its train); is the api's journey retention stuck?"
         );
     }
 }
 
 /// Exports `distant_signal_aggregator_pinned_trains_missing_data{kind}`: the
-/// trains a journey leg is bound to that lost data the pin keeps
+/// trains of journeys that lost data the pin keeps
 /// (`queries::pinned_train_gaps`). Runs before the prunes, so it sees what
 /// the previous run left. A failure is logged and leaves the gauge as it was.
 async fn report_pinned_train_gaps(
@@ -381,6 +381,7 @@ async fn report_pinned_train_gaps(
         trains_retention_days,
         trains_snapshot_guard_max_days,
         queries::pin_shipped_date(),
+        queries::version_pin_shipped_date(),
     )
     .await
     {
@@ -398,6 +399,7 @@ async fn report_pinned_train_gaps(
         ("schedule_departures", gaps.schedule_departures),
         ("calling_points", gaps.calling_points),
         ("current_state", gaps.current_state),
+        ("train", gaps.train),
     ] {
         metrics::gauge!(
             ds_runtime::metrics::metric_name("aggregator_pinned_trains_missing_data"),
@@ -408,7 +410,7 @@ async fn report_pinned_train_gaps(
             tracing::error!(
                 kind,
                 count,
-                "trains a journey leg is bound to are missing data the pin should have kept"
+                "trains of journeys are missing data the pin should have kept"
             );
         }
     }

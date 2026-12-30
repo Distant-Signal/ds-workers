@@ -27,36 +27,35 @@ and pruned after `untrackedTrainsRetentionDays` (14 days by default). A
 train with a subscription is archived and pruned after
 `trainsRetentionDays` (30 days by default).
 
-**Journey hold (all `trains` prunes, archived or not).** A train that a
-journey leg is bound to is not deleted for as long as that leg exists,
-however old it is: the journey keeps the train's whole scheduled and tracked
+**Journey hold (all `trains` prunes, archived or not).** A train in any
+version of a journey, the current one or an earlier one, is not deleted for
+as long as the journey exists, however old it is: the journey keeps the train's whole scheduled and tracked
 data (movement events, current state, reasons, service labels) and the train
 stays found by its uid. Tracking a train is a one-leg journey, so this covers
-every tracked train. The test is `train_subscriptions.trains_id = trains.id`
-joined to `journey_legs.train_subscription_id`; whether the leg has a final
+every tracked train. An earlier version's train usually has no subscription
+any more, so the hold applies to both tiers. The test is ds-core's view
+`journey_version_trains`, which lists each such train and its own service date
+once and says nothing about whose journey it is; whether a leg has a final
 snapshot (`journey_legs.final_snapshot_at`) no longer matters, and the
-snapshot is a fallback, not a reason to delete. The hold ends when the api's
-journey retention deletes the leg's `train_subscriptions` row
-(`PAST_TRAVEL_RETENTION_DAYS`, 548 days from the service date; the journey
-goes with it), after which the train is an ordinary tracked train and goes
-at `trainsRetentionDays`, archived first. A train with a subscription but no
-leg is not held.
+snapshot is a fallback, not a reason to delete. The hold ends when the
+journey is deleted, by its owner or by the api's journey retention
+(`PAST_TRAVEL_RETENTION_DAYS`, 548 days from the service date), after which
+the train is an ordinary one and goes at its tier's window, archived first. A
+train with a subscription but in no journey is not held.
 
 The hold has a hard bound, `TRAINS_SNAPSHOT_GUARD_MAX_DAYS` (default 600,
 counted from the train's `service_date`; 0 turns the hold off; the variable
 keeps its first name). It is above the 548-day journey retention on purpose:
 past it the row is archived and pruned anyway, so a journey retention that
 stopped running cannot grow `trains` without bound. Each retention run logs a
-WARN with `held` (kept past retention) and `forced` (pruned by the bound with
-a leg still bound), and exports
+WARN with `held` (kept past retention) and `forced` (pruned by the bound while
+a journey still has it), and exports
 `distant_signal_aggregator_trains_snapshot_guard_held` (gauge) and
 `distant_signal_aggregator_trains_snapshot_guard_forced_total` (counter).
 While rows are held, the cheap "nothing old enough" probe no longer
 short-circuits, so every run does the candidate scan; the scan walks the
 held rows (one index probe each) before the rows behind them. The hold
-reads `journey_legs (train_subscription_id)` and
-`train_subscriptions (id, trains_id)`, which the aggregator role has from
-ds-core v0.17.6: the grants setup Job must have run before an aggregator
+reads the view `journey_version_trains`: its migration and grant must have run before an aggregator
 with the hold rolls out, or the prune fails with permission denied. No chart
 change is needed (the default applies, and ds-deploy's
 `check-config-defaults-chart.py` already lists the variable as unwired); a
@@ -66,7 +65,7 @@ an unbound tracked train goes.
 
 **Pinned schedule, Darwin and board rows.** Tracking a train pins the rest of
 what the train page and leg detail read about it, not only the `trains` row.
-The retention run keeps, for each train a journey leg is bound to (the same
+The retention run keeps, for each train in any version of a journey (the same
 test and the same hard bound as the journey hold above), only the rows keyed
 to that train and service date, past their own windows:
 
@@ -81,10 +80,10 @@ to that train and service date, past their own windows:
 | `tracked_stop_boards`, `tracked_stop_arrival_boards` | `(train_uid, service_date)` | 14 days from the last poll; held to at most 300 days from the row's own `polled_at` (licence cap, below) | the station board last polled for each of the train's stops | one row per stop with a JSON board, about 2 to 20 KB each, so up to a few hundred KB |
 
 The Darwin and board windows are 14 days for every train, not only for pinned
-ones (DS-1361). A train swapped out of a journey is on no current leg, so the
-pin doesn't hold its rows, and they are the evidence for the journey's earlier
-versions. This stays until a rule that also pins the trains of earlier
-versions replaces it (DS-1360).
+ones (DS-1361). That was to keep the rows of a train swapped out of a journey
+until the pin covered earlier versions too, which it now does (DS-1371). The
+windows go back to 2 days and 24 hours once this has run cleanly in production
+(DS-1372).
 
 **Boards are capped at 300 days (decision of 2026-11-22, DS-638).** The two
 board tables are LDBWS-derived (ds-core: `tracked_stop_arrival_boards` is the
@@ -116,9 +115,8 @@ still strips `raw_body` from every archived movement event (triage decision
 DQ14, below), and `trust_event_backlog` keeps its 1-day window; neither
 changes.
 
-Every one of these is a single anti-join against the set of bound trains
-(`PINNED_TRAINS_CTE`, evaluated once per statement from the legs, never from
-a scan of `trains`), so a prune costs what it did plus one hash probe per row
+Every one of these is a single anti-join against the set of the journeys' trains
+(`PINNED_TRAINS_CTE`, evaluated once per statement), so a prune costs what it did plus one hash probe per row
 it would have deleted; no row is deleted and re-inserted, and the first run
 after this ships deletes nothing more than before, so there is no bulk write
 (until the storage migration the node's kubelet eviction threshold is 5%
@@ -126,7 +124,7 @@ free, but the pin only adds the few KB above per bound train, never a whole
 day). The pin keeps what exists: a row that was already pruned, or never
 recorded (a Darwin call for a train bound more than 14 days after its start date,
 a board for a stop the train had already passed), is not recovered. The pin
-ends with the journey hold: when the journey (so the leg) is deleted or the
+ends with the journey hold: when the journey is deleted or the
 bound passes, the rows go on the next run by the ordinary rule. These tables
 are not archived; `ARCHIVABLE_TABLES` is still `trains` and the archive's
 order (upload, then delete) is untouched.
@@ -148,8 +146,13 @@ retention to have removed the rows, that have no `schedule_services` row
 (`kind="schedule_services"`), no `schedule_destination_departures` row
 (`schedule_departures`), neither `trains.calling_points` nor a
 `schedule_calling_points_full` row (`calling_points`) or no
-`train_current_state` row (`current_state`). All zero while the pin works;
-the retention run also logs an ERROR per non-zero kind.
+`train_current_state` row (`current_state`). `kind="train"` covers every
+version of a journey: trains from 2027-01-12 on, when the hold covered earlier
+versions (DS-1371), whose `trains` row is gone. The other kinds leave out a
+train that only an earlier version has: one cancelled in the timetable before
+it ran has no schedule rows and maybe no live state, without any loss.
+`train` can miss a night train, whose leg can be dated a day after it. All zero
+while the pin works; the retention run also logs an ERROR per non-zero kind.
 
 `distant_signal_aggregator_bound_legs_without_train{state}` (gauge) counts the
 other way a leg can lose data: the train legs of journeys still kept whose

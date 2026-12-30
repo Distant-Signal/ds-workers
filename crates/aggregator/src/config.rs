@@ -317,16 +317,16 @@ pub(crate) struct Config {
 
     /// Hard upper bound, in days since `service_date`, on the journey hold
     /// (the variable keeps its first name, `TRAINS_SNAPSHOT_GUARD_MAX_DAYS`,
-    /// which the chart already lists). A `trains` row a journey leg is bound
-    /// to (through `train_subscriptions.trains_id`) is kept, with its
-    /// movement events, current state and reasons, for as long as that leg
-    /// exists, whatever `trains_retention_days` says: the api deletes the
-    /// leg's subscription when it passes the journey retention (548 days),
-    /// which releases the train. Past this bound the row is pruned anyway, so
+    /// which the chart already lists). A `trains` row in any version of
+    /// a journey, the current one or an earlier one, is kept, with its
+    /// movement events, current state and reasons, for as long as the journey
+    /// exists, whatever `trains_retention_days` and
+    /// `untracked_trains_retention_days` say: the api deletes the journey when
+    /// it passes the journey retention (548 days), which releases the train. Past this bound the row is pruned anyway, so
     /// a journey retention that stopped running cannot grow `trains` without
     /// bound (a WARN counts those rows). Keep it above the journey retention;
     /// 0 turns the hold off. Needs the aggregator role's SELECT on
-    /// `journey_legs (train_subscription_id)` (ds-core v0.17.6).
+    /// the view `journey_version_trains` (ds-core).
     #[arg(long, env, default_value_t = 600, value_parser = non_negative_retention)]
     pub trains_snapshot_guard_max_days: i64,
 
