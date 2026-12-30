@@ -1081,7 +1081,7 @@ async fn prune_schedule_unpinned(
 /// `board_pin_max_days` days ago. The boards are LDBWS-derived, so RDM's
 /// 300-day ceiling applies to every copy: the hold counts from the row's own
 /// `polled_at` and ends there even while the train is pinned. 0 holds
-/// nothing (the ordinary 14-day rule).
+/// nothing (the ordinary 24-hour rule).
 async fn prune_boards_unpinned(
     pool: &PgPool,
     table: &'static str,
@@ -1237,13 +1237,11 @@ pub(crate) async fn prune_schedule_associations(
 }
 
 /// How many days past its scheduled start date a Darwin Push Port row
-/// (DS-152) is kept. Live pages read only today's and tomorrow's trains, but
-/// a train swapped out of a journey is on no current leg, so nothing pins its
-/// rows ([`PINNED_TRAINS_CTE`]). They are the evidence for the journey's
-/// earlier versions (its platforms, forecasts and cancellations, for Delay
-/// Repay), so every train's are kept for two weeks, until a rule that pins
-/// the trains of earlier versions replaces this (DS-1360).
-pub(crate) const DARWIN_RETENTION_DAYS: i32 = 14;
+/// (DS-152) is kept. Live pages read only today's and tomorrow's trains, and
+/// an overnight train finishes the day after its start, so two days is
+/// generous. The trains of a journey, in its current plan or any earlier
+/// version, are held for longer by [`PINNED_TRAINS_CTE`].
+pub(crate) const DARWIN_RETENTION_DAYS: i32 = 2;
 
 /// Batch size for the Darwin prunes' delete loops, as
 /// [`PRUNE_TRUST_EVENT_BACKLOG_BATCH`]. A day of `darwin_calls` is hundreds of
@@ -1383,12 +1381,12 @@ pub(crate) async fn prune_darwin_associations(
     Ok(pruned)
 }
 
-/// How long a `tracked_stop_boards` row is kept after its last poll: 14 days.
+/// How long a `tracked_stop_boards` row is kept after its last poll.
 /// Live pages read only the latest board of a stop that is still to come (the
-/// api ignores a board over 10 minutes old). The rest is evidence for a
-/// journey's earlier versions, for the reason and as long as
-/// [`DARWIN_RETENTION_DAYS`] gives. Well under RDM's 300-day ceiling.
-pub(crate) const TRACKED_STOP_BOARDS_RETENTION_HOURS: i32 = 14 * 24;
+/// api ignores a board over 10 minutes old), so a day is generous. The boards
+/// of a journey's trains are held for longer, as [`DARWIN_RETENTION_DAYS`]
+/// says, up to RDM's 300-day ceiling.
+pub(crate) const TRACKED_STOP_BOARDS_RETENTION_HOURS: i32 = 24;
 
 /// Prunes `tracked_stop_boards` rows last polled more than
 /// [`TRACKED_STOP_BOARDS_RETENTION_HOURS`] ago: the poller stops polling a
@@ -2385,9 +2383,9 @@ mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    /// DS-152, DS-1361: the Darwin tables keep every train for 14 days after
-    /// its service date, tracked or not (a train swapped out of a journey is
-    /// on no leg), and lose the ones past `DARWIN_RETENTION_DAYS`.
+    /// DS-152: the Darwin tables keep a train in no journey for
+    /// `DARWIN_RETENTION_DAYS` after its service date, and lose the ones past
+    /// it.
     #[tokio::test]
     #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
                 prune_darwin -- --ignored --test-threads=1`"]
@@ -2414,7 +2412,10 @@ mod tests {
                 .expect("cleanup");
         };
         cleanup(&pool).await;
-        for (rid, age) in [(rids[0], 15), (rids[1], 14)] {
+        for (rid, age) in [
+            (rids[0], DARWIN_RETENTION_DAYS + 1),
+            (rids[1], DARWIN_RETENTION_DAYS),
+        ] {
             sqlx::query(
                 "INSERT INTO darwin_services (rid, uid, ssd, message_ts) \
                  VALUES ($1, 'T99999', CURRENT_DATE - $2::int, now())",
@@ -2590,16 +2591,16 @@ mod tests {
             .expect("connect to postgres");
         let cleanup = "DELETE FROM darwin_associations WHERE tiploc = 'TCOALESCE'";
         sqlx::query(cleanup).execute(&pool).await.expect("cleanup");
-        // 7 dates (none, and 12 to 17 days ago) by 18 times: midnight and a
+        // 7 dates (none, and 0 to 5 days ago) by 18 times: midnight and a
         // microsecond either side of it, on each of six days.
         sqlx::query(
             "INSERT INTO darwin_associations \
                  (main_rid, assoc_rid, tiploc, category, main_ssd, message_ts, updated_at) \
-             SELECT concat_ws('/', COALESCE(d.age, 0), w.age, w.us), 'X', 'TCOALESCE', 'NP', \
+             SELECT concat_ws('/', COALESCE(d.age, -1), w.age, w.us), 'X', 'TCOALESCE', 'NP', \
                     CURRENT_DATE - d.age, now(), \
                     (CURRENT_DATE - w.age)::timestamptz + w.us * interval '1 microsecond' \
-             FROM (VALUES (NULL::int), (12), (13), (14), (15), (16), (17)) AS d(age) \
-             CROSS JOIN (SELECT a.age, u.us FROM generate_series(12, 17) AS a(age) \
+             FROM (VALUES (NULL::int), (0), (1), (2), (3), (4), (5)) AS d(age) \
+             CROSS JOIN (SELECT a.age, u.us FROM generate_series(0, 5) AS a(age) \
                          CROSS JOIN (VALUES (-1), (0), (1)) AS u(us)) AS w",
         )
         .execute(&pool)
@@ -2651,10 +2652,10 @@ mod tests {
         seed_leg_on_train(&pool, "DARWINASSOC", 40).await;
         seed_pinnable_rows(&pool, uid, date, rid).await;
         for (main, assoc, written_days_ago) in [
-            ("OLD", "X", 15),
-            ("RECENT", "X", 13),
-            (rid, "X", 15),
-            ("X", rid, 15),
+            ("OLD", "X", DARWIN_RETENTION_DAYS + 1),
+            ("RECENT", "X", DARWIN_RETENTION_DAYS - 1),
+            (rid, "X", DARWIN_RETENTION_DAYS + 1),
+            ("X", rid, DARWIN_RETENTION_DAYS + 1),
         ] {
             sqlx::query(
                 "INSERT INTO darwin_associations \
@@ -6915,7 +6916,7 @@ mod tests {
     }
 
     /// Every schedule, Darwin and board row a train's page reads, keyed to
-    /// `uid` on `date` (Darwin by `rid`), the boards polled 15 days ago: past
+    /// `uid` on `date` (Darwin by `rid`), the boards polled 3 days ago: past
     /// the ordinary rule. Clears an earlier run's rows first.
     async fn seed_pinnable_rows(pool: &PgPool, uid: &str, date: NaiveDate, rid: &str) {
         clear_pinnable_rows(pool, uid, rid).await;
@@ -6968,12 +6969,12 @@ mod tests {
             ),
             (
                 "INSERT INTO tracked_stop_boards (train_uid, service_date, crs, polled_at, departures) \
-                 VALUES ($2, $1, 'EUS', now() - interval '15 days', '[]'::jsonb)",
+                 VALUES ($2, $1, 'EUS', now() - interval '3 days', '[]'::jsonb)",
                 0,
             ),
             (
                 "INSERT INTO tracked_stop_arrival_boards (train_uid, service_date, crs, polled_at, arrivals) \
-                 VALUES ($2, $1, 'MAN', now() - interval '15 days', '[]'::jsonb)",
+                 VALUES ($2, $1, 'MAN', now() - interval '3 days', '[]'::jsonb)",
                 0,
             ),
         ];
@@ -7102,7 +7103,7 @@ mod tests {
 
     /// Tracking pins the train's schedule, Darwin and board rows: a train a
     /// journey leg is bound to keeps every row keyed to it far past the 8-day
-    /// schedule window and the 14-day Darwin and board windows;
+    /// schedule window, the 2-day Darwin window and the 24-hour board window;
     /// an unbound train of the same age loses them; and once the journey is
     /// deleted the rows go on the next run. Only that train's rows are held
     /// (a neighbouring train of the same service date is pruned).
@@ -7448,13 +7449,13 @@ mod tests {
         cleanup_leg_on_train(&pool, "BUS").await;
     }
 
-    /// DS-1361: a board of a train in no version of any journey stays for 14
-    /// days after its last poll.
+    /// A board of a train in no version of any journey stays for 24 hours after
+    /// its last poll.
     #[tokio::test]
     #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
-                prune_keeps_an_unbound_trains_boards_for_two_weeks \
+                prune_keeps_an_unbound_trains_boards_for_a_day \
                 -- --ignored --test-threads=1`"]
-    async fn prune_keeps_an_unbound_trains_boards_for_two_weeks() {
+    async fn prune_keeps_an_unbound_trains_boards_for_a_day() {
         let database_url =
             std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
         let pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
@@ -7465,10 +7466,13 @@ mod tests {
             ("tracked_stop_boards", "departures"),
             ("tracked_stop_arrival_boards", "arrivals"),
         ] {
-            for (crs, hours) in [("OLD", 14 * 24 + 1), ("NEW", 14 * 24 - 1)] {
+            for (crs, hours) in [
+                ("OLD", TRACKED_STOP_BOARDS_RETENTION_HOURS + 1),
+                ("NEW", TRACKED_STOP_BOARDS_RETENTION_HOURS - 1),
+            ] {
                 sqlx::query(&format!(
                     "INSERT INTO {table} (train_uid, service_date, crs, polled_at, {column}) \
-                     VALUES ($1, CURRENT_DATE - 14, $2, now() - make_interval(hours => $3::int), \
+                     VALUES ($1, CURRENT_DATE - 1, $2, now() - make_interval(hours => $3::int), \
                              '[]'::jsonb)"
                 ))
                 .bind(uid)
@@ -7497,7 +7501,7 @@ mod tests {
     /// more than 300 days ago is pruned while its schedule and Darwin rows
     /// (inside the 600-day bound) stay; a board polled under 300 days ago
     /// stays; with the board hold at 0 a pinned board goes by the ordinary
-    /// 14-day rule.
+    /// 24-hour rule.
     #[tokio::test]
     #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
                 prune_caps_the_pinned_boards_at_the_ldbws_ceiling \
@@ -7555,7 +7559,7 @@ mod tests {
             }
         }
 
-        // No board hold: every pinned board older than 14 days goes.
+        // No board hold: every pinned board older than 24 hours goes.
         prune_tracked_stop_boards(&pool, 600, 0).await.unwrap();
         prune_tracked_stop_arrival_boards(&pool, 600, 0)
             .await
