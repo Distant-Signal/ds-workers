@@ -2589,6 +2589,13 @@ pub(crate) struct CommitCheckLeg {
     /// 3, `journeys.regular_plan_status`): `pending`, `suggested`,
     /// `committed` or `no_service`; `None` when it never planned it.
     pub regular_plan_status: Option<String>,
+    /// The plan sweep's `noTrains` ([`Self::no_trains`]), as stored.
+    pub plan_no_trains: Option<sqlx::types::Json<serde_json::Value>>,
+    /// The regular journey's own ends, for the push copy when no train runs.
+    pub template_origin_crs: Option<String>,
+    pub template_destination_crs: Option<String>,
+    pub template_origin_name: Option<String>,
+    pub template_destination_name: Option<String>,
     /// Another train of the journey is picked, so this leg is the rest of it.
     pub other_train_picked: bool,
     /// Why the sweep chose its suggestion: `usual`, `same_operator` or
@@ -2604,6 +2611,29 @@ pub(crate) struct CommitCheckLeg {
     /// nearest, or once a train is picked.
     pub plan_leave_by: Option<DateTime<Utc>>,
     pub plan_leave_by_departure: Option<DateTime<Utc>>,
+}
+
+/// Why a day is `no_service` when the timetable has no train at all for it:
+/// the search the api's plan sweep made (`journeys.regular_plan.noTrains`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NoTrains {
+    pub origin_crs: String,
+    pub destination_crs: String,
+    /// `depart_after` or `arrive_by`, on the day itself.
+    pub target_kind: String,
+    pub target_time: chrono::NaiveTime,
+    /// It kept to the regular journey's route and operator choices.
+    #[serde(default)]
+    pub limited: bool,
+}
+
+impl CommitCheckLeg {
+    /// `None` when the api didn't say (it doesn't know, or is an older one),
+    /// or said something unknown.
+    pub(crate) fn no_trains(&self) -> Option<NoTrains> {
+        serde_json::from_value(self.plan_no_trains.as_ref()?.0.clone()).ok()
+    }
 }
 
 /// [`unmatched_auto_legs_for_commit_check`]'s query, each leg end read
@@ -2649,6 +2679,10 @@ fn commit_check_legs_sql(filter: &str) -> String {
                 (CASE WHEN dov.template_id IS NOT NULL THEN dov.usual_itinerary IS NOT NULL \
                       ELSE jt.usual_itinerary IS NOT NULL END) AS has_usual_itinerary, \
                 j.regular_plan_status, \
+                j.regular_plan->'noTrains' AS plan_no_trains, \
+                jt.origin_crs AS template_origin_crs, \
+                jt.destination_crs AS template_destination_crs, \
+                sto.name AS template_origin_name, std.name AS template_destination_name, \
                 EXISTS (SELECT 1 FROM journey_legs ol \
                         WHERE ol.journey_id = j.id AND ol.kind = 'train' \
                           AND ol.match_mode <> 'unmatched') AS other_train_picked, \
@@ -2667,6 +2701,8 @@ fn commit_check_legs_sql(filter: &str) -> String {
          LEFT JOIN trains tr ON tr.id = ts.trains_id \
          LEFT JOIN stations so ON so.crs = UPPER({origin})::bpchar \
          LEFT JOIN stations sd ON sd.crs = UPPER({destination})::bpchar \
+         LEFT JOIN stations sto ON sto.crs = UPPER(jt.origin_crs)::bpchar \
+         LEFT JOIN stations std ON std.crs = UPPER(jt.destination_crs)::bpchar \
          WHERE jl.match_mode = 'unmatched' \
            AND jl.kind = 'train' \
            AND jl.service_date = $1 \
