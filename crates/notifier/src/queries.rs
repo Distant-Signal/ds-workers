@@ -3103,7 +3103,7 @@ pub(crate) async fn find_or_create_train_with_cif_schedule(
     .bind(schedule.destination_crs.as_deref())
     .fetch_one(&mut *tx)
     .await?;
-    ds_store::trains::fill_route_into_subscribers(&mut *tx, row.0).await?;
+    ds_store::trains::fill_route_into_subscribers(&mut tx, row.0).await?;
     tx.commit().await?;
     Ok(row.0)
 }
