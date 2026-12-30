@@ -1183,7 +1183,7 @@ async fn run_retention(
     ))
     .increment(schedule_associations_pruned);
 
-    // The Darwin Push Port tables (DS-152), a fixed 14 days past their
+    // The Darwin Push Port tables (DS-152), a fixed 2 days past their
     // service date (`queries::DARWIN_RETENTION_DAYS`).
     // Each counts its rows batch by batch.
     retention_step(
