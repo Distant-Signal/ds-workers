@@ -1183,38 +1183,22 @@ async fn run_retention(
 
     // The Darwin Push Port tables (DS-152), a fixed 14 days past their
     // service date (`queries::DARWIN_RETENTION_DAYS`).
-    for (task, pruned) in [
-        (
-            "darwin_calls",
-            retention_step(
-                "darwin_calls",
-                queries::prune_darwin_calls(pool, trains_snapshot_guard_max_days),
-            )
-            .await,
-        ),
-        (
-            "darwin_services",
-            retention_step(
-                "darwin_services",
-                queries::prune_darwin_services(pool, trains_snapshot_guard_max_days),
-            )
-            .await,
-        ),
-        (
-            "darwin_associations",
-            retention_step(
-                "darwin_associations",
-                queries::prune_darwin_associations(pool, trains_snapshot_guard_max_days),
-            )
-            .await,
-        ),
-    ] {
-        metrics::counter!(
-            ds_runtime::metrics::metric_name("aggregator_darwin_rows_pruned_total"),
-            "table" => task
-        )
-        .increment(pruned);
-    }
+    // Each counts its rows batch by batch.
+    retention_step(
+        "darwin_calls",
+        queries::prune_darwin_calls(pool, trains_snapshot_guard_max_days),
+    )
+    .await;
+    retention_step(
+        "darwin_services",
+        queries::prune_darwin_services(pool, trains_snapshot_guard_max_days),
+    )
+    .await;
+    retention_step(
+        "darwin_associations",
+        queries::prune_darwin_associations(pool, trains_snapshot_guard_max_days),
+    )
+    .await;
 
     let tracked_stop_boards_pruned = retention_step(
         "tracked_stop_boards",

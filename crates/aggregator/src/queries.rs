@@ -1248,42 +1248,120 @@ pub(crate) async fn prune_schedule_associations(
 /// the trains of earlier versions replaces this (DS-1360).
 pub(crate) const DARWIN_RETENTION_DAYS: i32 = 14;
 
+/// Batch size for the Darwin prunes' delete loops, as
+/// [`PRUNE_TRUST_EVENT_BACKLOG_BATCH`]. A day of `darwin_calls` is hundreds of
+/// thousands of rows and goes in one cycle, and a shorter
+/// [`DARWIN_RETENTION_DAYS`] makes many days due at once: as one statement
+/// that could pass [`RETENTION_STATEMENT_TIMEOUT`] and never get anywhere.
+const PRUNE_DARWIN_BATCH: i64 = 5000;
+
+/// How long one Darwin prune goes on starting batches. A backlog that needs
+/// longer is finished over the next retention passes, so that it doesn't hold
+/// up the prunes after it.
+const PRUNE_DARWIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What is due in `darwin_calls` and `darwin_services`, and in
+/// `darwin_associations` for a main service with a date.
+const DARWIN_SSD_DUE: &str = "x.ssd < CURRENT_DATE - $1::int ORDER BY x.ssd";
+const DARWIN_MAIN_SSD_DUE: &str = "x.main_ssd < CURRENT_DATE - $1::int ORDER BY x.main_ssd";
+/// What is due in `darwin_associations` when the main RID gave no date: by
+/// when it was last written. Its own statement, as a `COALESCE` of the two
+/// can't use the index on `main_ssd`.
+const DARWIN_UNDATED_DUE: &str =
+    "x.main_ssd IS NULL AND x.updated_at < (CURRENT_DATE - $1::int)::timestamptz";
+
+/// One batch of a Darwin prune: up to `$3` rows of `table` that are `due`,
+/// except those with the RID of a pinned train in one of `rid_cols`. By
+/// `ctid`, as the tables have keys of one to four columns: a row written
+/// between the read and the delete is left for the next cycle.
+///
+/// `NOT IN`, which Postgres looks up in a hash. For a `NOT EXISTS` the `LIMIT`
+/// makes it choose a nested loop, whose cost grows with the square of the
+/// pinned trains, as their rows are the ones each batch passes over. It is
+/// safe because no RID here can be null: each is (part of) a primary key.
+fn prune_darwin_batch_sql(table: &str, rid_cols: &[&str], due: &str) -> String {
+    let unpinned = rid_cols
+        .iter()
+        .map(|col| format!("x.{col} NOT IN (SELECT r.rid FROM pinned_rids r)"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "WITH {PINNED_TRAINS_CTE}, {PINNED_DARWIN_RIDS_CTE} \
+         DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+             SELECT x.ctid FROM {table} x WHERE {unpinned} AND {due} LIMIT $3))"
+    )
+}
+
+/// Runs [`prune_darwin_batch_sql`] until a batch comes back short or
+/// `deadline` has passed, one batch at least. Each batch is its own
+/// transaction and is counted when it is done, so what is deleted stays
+/// deleted, and counted, if a later one fails.
+async fn prune_darwin(
+    pool: &PgPool,
+    table: &'static str,
+    rid_cols: &[&str],
+    due: &'static str,
+    pin_guard_max_days: i64,
+    deadline: std::time::Instant,
+) -> Result<u64> {
+    let sql = prune_darwin_batch_sql(table, rid_cols, due);
+    let mut pruned = 0u64;
+    loop {
+        let result = execute_retention_delete(
+            pool,
+            sqlx::query(&sql)
+                .bind(DARWIN_RETENTION_DAYS)
+                .bind(pin_guard_max_days.to_string())
+                .bind(PRUNE_DARWIN_BATCH),
+        )
+        .await?;
+        let rows_affected = result.rows_affected();
+        metrics::counter!(
+            ds_runtime::metrics::metric_name("aggregator_darwin_rows_pruned_total"),
+            "table" => table
+        )
+        .increment(rows_affected);
+        pruned += rows_affected;
+        if rows_affected < PRUNE_DARWIN_BATCH as u64 {
+            return Ok(pruned);
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::info!(
+                table,
+                pruned,
+                "Darwin prune out of time; the next pass goes on"
+            );
+            return Ok(pruned);
+        }
+    }
+}
+
 /// Prunes `darwin_calls` (DS-152) past [`DARWIN_RETENTION_DAYS`] after the
 /// service's scheduled start date. ingest-writer only upserts the Darwin
 /// tables, so nothing else deletes them.
 pub(crate) async fn prune_darwin_calls(pool: &PgPool, pin_guard_max_days: i64) -> Result<u64> {
-    let sql = format!(
-        "WITH {PINNED_TRAINS_CTE}, {PINNED_DARWIN_RIDS_CTE} \
-         DELETE FROM darwin_calls c \
-         WHERE c.ssd < CURRENT_DATE - $1::int \
-           AND NOT EXISTS (SELECT 1 FROM pinned_rids r WHERE r.rid = c.rid)"
-    );
-    let result = execute_retention_delete(
+    prune_darwin(
         pool,
-        sqlx::query(&sql)
-            .bind(DARWIN_RETENTION_DAYS)
-            .bind(pin_guard_max_days.to_string()),
+        "darwin_calls",
+        &["rid"],
+        DARWIN_SSD_DUE,
+        pin_guard_max_days,
+        std::time::Instant::now() + PRUNE_DARWIN_BUDGET,
     )
-    .await?;
-    Ok(result.rows_affected())
+    .await
 }
 
 /// Prunes `darwin_services` (DS-152), as [`prune_darwin_calls`].
 pub(crate) async fn prune_darwin_services(pool: &PgPool, pin_guard_max_days: i64) -> Result<u64> {
-    let sql = format!(
-        "WITH {PINNED_TRAINS_CTE}, {PINNED_DARWIN_RIDS_CTE} \
-         DELETE FROM darwin_services s \
-         WHERE s.ssd < CURRENT_DATE - $1::int \
-           AND NOT EXISTS (SELECT 1 FROM pinned_rids r WHERE r.rid = s.rid)"
-    );
-    let result = execute_retention_delete(
+    prune_darwin(
         pool,
-        sqlx::query(&sql)
-            .bind(DARWIN_RETENTION_DAYS)
-            .bind(pin_guard_max_days.to_string()),
+        "darwin_services",
+        &["rid"],
+        DARWIN_SSD_DUE,
+        pin_guard_max_days,
+        std::time::Instant::now() + PRUNE_DARWIN_BUDGET,
     )
-    .await?;
-    Ok(result.rows_affected())
+    .await
 }
 
 /// Prunes `darwin_associations` (DS-152) by the main service's scheduled
@@ -1292,21 +1370,20 @@ pub(crate) async fn prune_darwin_associations(
     pool: &PgPool,
     pin_guard_max_days: i64,
 ) -> Result<u64> {
-    let sql = format!(
-        "WITH {PINNED_TRAINS_CTE}, {PINNED_DARWIN_RIDS_CTE} \
-         DELETE FROM darwin_associations a \
-         WHERE COALESCE(a.main_ssd, a.updated_at::date) < CURRENT_DATE - $1::int \
-           AND NOT EXISTS (SELECT 1 FROM pinned_rids r WHERE r.rid = a.main_rid) \
-           AND NOT EXISTS (SELECT 1 FROM pinned_rids r WHERE r.rid = a.assoc_rid)"
-    );
-    let result = execute_retention_delete(
-        pool,
-        sqlx::query(&sql)
-            .bind(DARWIN_RETENTION_DAYS)
-            .bind(pin_guard_max_days.to_string()),
-    )
-    .await?;
-    Ok(result.rows_affected())
+    let deadline = std::time::Instant::now() + PRUNE_DARWIN_BUDGET;
+    let mut pruned = 0;
+    for due in [DARWIN_MAIN_SSD_DUE, DARWIN_UNDATED_DUE] {
+        pruned += prune_darwin(
+            pool,
+            "darwin_associations",
+            &["main_rid", "assoc_rid"],
+            due,
+            pin_guard_max_days,
+            deadline,
+        )
+        .await?;
+    }
+    Ok(pruned)
 }
 
 /// How long a `tracked_stop_boards` row is kept after its last poll: 14 days.
@@ -2343,6 +2420,211 @@ mod tests {
                 .expect("read");
         assert_eq!(left, vec![rids[1].to_string()]);
         cleanup(&pool).await;
+    }
+
+    /// More rows than one batch go in one call, and rows past the window that
+    /// a tracked train pins, the oldest there are, neither go nor stop it.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
+                prune_darwin -- --ignored --test-threads=1`"]
+    async fn prune_darwin_deletes_in_batches_past_the_pinned_rows() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new()
+            .connect(&database_url)
+            .await
+            .expect("connect to postgres");
+        let cleanup = async |pool: &PgPool| {
+            sqlx::query("DELETE FROM darwin_calls WHERE rid LIKE 'TESTDS1379%'")
+                .execute(pool)
+                .await
+                .expect("cleanup");
+        };
+        cleanup(&pool).await;
+        let date = Utc::now().date_naive() - chrono::Duration::days(40);
+        let (uid, rid) = ("TEST-SNAPSHOT-GUARD-DARWINBATCH", "TESTPINDARWINBATCH");
+        seed_leg_on_train(&pool, "DARWINBATCH", 40).await;
+        seed_pinnable_rows(&pool, uid, date, rid).await;
+        let rows = 2 * PRUNE_DARWIN_BATCH + 7;
+        sqlx::query(
+            "INSERT INTO darwin_calls (rid, tiploc, wtd, ssd) \
+             SELECT 'TESTDS1379' || gs, 'YORK', '10:00', CURRENT_DATE - 20 \
+             FROM generate_series(1, $1) AS gs",
+        )
+        .bind(rows)
+        .execute(&pool)
+        .await
+        .expect("seed calls");
+
+        let (pruned, queries) = count_queries(prune_darwin_calls(&pool, 600)).await;
+        let pruned = pruned.expect("prune calls");
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT rid FROM darwin_calls WHERE rid LIKE 'TESTDS1379%' OR rid = $1",
+        )
+        .bind(rid)
+        .fetch_all(&pool)
+        .await
+        .expect("read");
+        cleanup(&pool).await;
+        clear_pinnable_rows(&pool, uid, rid).await;
+        cleanup_leg_on_train(&pool, "DARWINBATCH").await;
+
+        assert_eq!(left, [rid]);
+        assert!(pruned >= rows as u64, "pruned {pruned}");
+        if pruned == rows as u64 {
+            assert_eq!(
+                queries,
+                3 * QUERIES_PER_RETENTION_DELETE,
+                "two full batches and a short one"
+            );
+        }
+    }
+
+    /// A prune out of time stops after the batch it is on, and the next pass
+    /// goes on from there.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
+                prune_darwin -- --ignored --test-threads=1`"]
+    async fn prune_darwin_out_of_time_leaves_the_rest_for_the_next_pass() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new()
+            .connect(&database_url)
+            .await
+            .expect("connect to postgres");
+        let cleanup = "DELETE FROM darwin_calls WHERE rid LIKE 'TESTTIMEDS1379%'";
+        sqlx::query(cleanup).execute(&pool).await.expect("cleanup");
+        sqlx::query(
+            "INSERT INTO darwin_calls (rid, tiploc, wtd, ssd) \
+             SELECT 'TESTTIMEDS1379' || gs, 'YORK', '10:00', CURRENT_DATE - 20 \
+             FROM generate_series(1, $1) AS gs",
+        )
+        .bind(PRUNE_DARWIN_BATCH + 7)
+        .execute(&pool)
+        .await
+        .expect("seed calls");
+        let batch = PRUNE_DARWIN_BATCH as u64;
+        let pruned = prune_darwin(
+            &pool,
+            "darwin_calls",
+            &["rid"],
+            DARWIN_SSD_DUE,
+            600,
+            std::time::Instant::now(),
+        )
+        .await
+        .expect("prune out of time");
+        let rest = prune_darwin_calls(&pool, 600).await.expect("next pass");
+        sqlx::query(cleanup).execute(&pool).await.expect("cleanup");
+        assert_eq!(pruned, batch, "one batch");
+        assert!(rest >= 7, "the rest: {rest}");
+    }
+
+    /// The two statements of the associations prune take exactly the rows that
+    /// one on `COALESCE(main_ssd, updated_at::date)` would, for every mix of
+    /// the two columns around the cutoff, midnight included.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
+                prune_darwin -- --ignored --test-threads=1`"]
+    async fn prune_darwin_associations_takes_the_rows_the_coalesce_would() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new()
+            .connect(&database_url)
+            .await
+            .expect("connect to postgres");
+        let cleanup = "DELETE FROM darwin_associations WHERE tiploc = 'TCOALESCE'";
+        sqlx::query(cleanup).execute(&pool).await.expect("cleanup");
+        // 7 dates (none, and 12 to 17 days ago) by 18 times: midnight and a
+        // microsecond either side of it, on each of six days.
+        sqlx::query(
+            "INSERT INTO darwin_associations \
+                 (main_rid, assoc_rid, tiploc, category, main_ssd, message_ts, updated_at) \
+             SELECT concat_ws('/', COALESCE(d.age, 0), w.age, w.us), 'X', 'TCOALESCE', 'NP', \
+                    CURRENT_DATE - d.age, now(), \
+                    (CURRENT_DATE - w.age)::timestamptz + w.us * interval '1 microsecond' \
+             FROM (VALUES (NULL::int), (12), (13), (14), (15), (16), (17)) AS d(age) \
+             CROSS JOIN (SELECT a.age, u.us FROM generate_series(12, 17) AS a(age) \
+                         CROSS JOIN (VALUES (-1), (0), (1)) AS u(us)) AS w",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed associations");
+        let read = async |filter: &str| -> Vec<String> {
+            sqlx::query_scalar(&format!(
+                "SELECT main_rid FROM darwin_associations \
+                 WHERE tiploc = 'TCOALESCE' AND {filter} ORDER BY 1"
+            ))
+            .fetch_all(&pool)
+            .await
+            .expect("read")
+        };
+        let all = read("true").await;
+        let kept = read(&format!(
+            "NOT COALESCE(main_ssd, updated_at::date) < CURRENT_DATE - {DARWIN_RETENTION_DAYS}"
+        ))
+        .await;
+        prune_darwin_associations(&pool, 600).await.expect("prune");
+        let left = read("true").await;
+        sqlx::query(cleanup).execute(&pool).await.expect("cleanup");
+        assert_eq!(all.len(), 7 * 18);
+        assert!(!kept.is_empty() && kept.len() < all.len());
+        assert_eq!(left, kept);
+    }
+
+    /// An association whose main RID gave no date goes by its last write, and
+    /// a pinned train's stays whichever side of it the train is.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
+                prune_darwin -- --ignored --test-threads=1`"]
+    async fn prune_darwin_associations_goes_by_the_last_write_without_a_date() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new()
+            .connect(&database_url)
+            .await
+            .expect("connect to postgres");
+        let cleanup = async |pool: &PgPool| {
+            sqlx::query("DELETE FROM darwin_associations WHERE tiploc = 'TDS1379'")
+                .execute(pool)
+                .await
+                .expect("cleanup");
+        };
+        cleanup(&pool).await;
+        let date = Utc::now().date_naive() - chrono::Duration::days(40);
+        let (uid, rid) = ("TEST-SNAPSHOT-GUARD-DARWINASSOC", "TESTPINDARWINASSOC");
+        seed_leg_on_train(&pool, "DARWINASSOC", 40).await;
+        seed_pinnable_rows(&pool, uid, date, rid).await;
+        for (main, assoc, written_days_ago) in [
+            ("OLD", "X", 15),
+            ("RECENT", "X", 13),
+            (rid, "X", 15),
+            ("X", rid, 15),
+        ] {
+            sqlx::query(
+                "INSERT INTO darwin_associations \
+                     (main_rid, assoc_rid, tiploc, category, message_ts, updated_at) \
+                 VALUES ($1, $2, 'TDS1379', 'NP', now(), now() - make_interval(days => $3::int))",
+            )
+            .bind(main)
+            .bind(assoc)
+            .bind(written_days_ago)
+            .execute(&pool)
+            .await
+            .expect("association");
+        }
+
+        prune_darwin_associations(&pool, 600).await.expect("prune");
+        let mut left: Vec<String> =
+            sqlx::query_scalar("SELECT main_rid FROM darwin_associations WHERE tiploc = 'TDS1379'")
+                .fetch_all(&pool)
+                .await
+                .expect("read");
+        left.sort();
+        cleanup(&pool).await;
+        clear_pinnable_rows(&pool, uid, rid).await;
+        cleanup_leg_on_train(&pool, "DARWINASSOC").await;
+        assert_eq!(left, ["RECENT", rid, "X"]);
     }
 
     #[tokio::test]
@@ -7108,7 +7390,45 @@ mod tests {
     /// shows whether the predicate can use an index at all (tiny test
     /// tables would otherwise always seq-scan).
     async fn explain_without_seqscan(pool: &PgPool, sql: &str) -> String {
+        let tx = pool.begin().await.unwrap();
+        explain_in(tx, sql).await
+    }
+
+    /// [`explain_without_seqscan`] with 3,000 trains held by a journey, each
+    /// with an old Darwin service, call and association: enough for the
+    /// planner to care how it leaves them out.
+    async fn explain_with_held_trains(pool: &PgPool, sql: &str) -> String {
         let mut tx = pool.begin().await.unwrap();
+        for seed in [
+            "INSERT INTO users (id, name) VALUES ('TEST-HELD', 'TEST-HELD')",
+            "INSERT INTO trains (train_uid, service_date) \
+             SELECT 'TEST-HELD-' || gs, CURRENT_DATE - 40 FROM generate_series(1, 3000) AS gs",
+            "INSERT INTO train_subscriptions \
+                 (user_id, trains_id, service_date, pin_origin_crs, pin_scheduled_departure) \
+             SELECT 'TEST-HELD', id, service_date, 'EUS', now() FROM trains \
+             WHERE train_uid LIKE 'TEST-HELD-%'",
+            "INSERT INTO journeys (user_id) VALUES ('TEST-HELD')",
+            "INSERT INTO journey_legs (journey_id, leg_order, origin_crs, destination_crs, \
+                 service_date, train_subscription_id, match_mode) \
+             SELECT j.id, row_number() OVER (), 'EUS', 'MAN', s.service_date, s.id, 'manual' \
+             FROM train_subscriptions s JOIN journeys j ON j.user_id = s.user_id \
+             WHERE s.user_id = 'TEST-HELD'",
+            "INSERT INTO darwin_services (rid, uid, ssd, message_ts) \
+             SELECT 'TESTHELD' || train_uid, train_uid, service_date, now() FROM trains \
+             WHERE train_uid LIKE 'TEST-HELD-%'",
+            "INSERT INTO darwin_calls (rid, tiploc, wtd, ssd) \
+             SELECT rid, 'YORK', '10:00', ssd FROM darwin_services WHERE rid LIKE 'TESTHELD%'",
+            "INSERT INTO darwin_associations \
+                 (main_rid, assoc_rid, tiploc, category, main_ssd, message_ts) \
+             SELECT rid, 'X', 'YORK', 'NP', ssd, now() FROM darwin_services \
+             WHERE rid LIKE 'TESTHELD%'",
+        ] {
+            sqlx::query(seed).execute(&mut *tx).await.unwrap();
+        }
+        explain_in(tx, sql).await
+    }
+
+    async fn explain_in(mut tx: sqlx::Transaction<'_, sqlx::Postgres>, sql: &str) -> String {
         sqlx::query("SET LOCAL enable_seqscan = off")
             .execute(&mut *tx)
             .await
@@ -7289,6 +7609,47 @@ mod tests {
             assert!(
                 plan.contains(index),
                 "expected {index} in the plan for {sql}:\n{plan}"
+            );
+        }
+
+        for (table, rid_cols, due, index) in [
+            (
+                "darwin_calls",
+                &["rid"][..],
+                DARWIN_SSD_DUE,
+                "darwin_calls_ssd",
+            ),
+            (
+                "darwin_services",
+                &["rid"],
+                DARWIN_SSD_DUE,
+                "darwin_services_ssd",
+            ),
+            (
+                "darwin_associations",
+                &["main_rid", "assoc_rid"],
+                DARWIN_MAIN_SSD_DUE,
+                "darwin_associations_main_ssd",
+            ),
+            (
+                "darwin_associations",
+                &["main_rid", "assoc_rid"],
+                DARWIN_UNDATED_DUE,
+                "darwin_associations_main_ssd",
+            ),
+        ] {
+            let sql = prune_darwin_batch_sql(table, rid_cols, due)
+                .replace("$1", "14")
+                .replace("$2", "'600'")
+                .replace("$3", "5000");
+            let plan = explain_with_held_trains(&pool, &sql).await;
+            assert!(
+                plan.contains(index) && plan.contains("Tid Scan"),
+                "expected {index} and a Tid Scan in the plan for {sql}:\n{plan}"
+            );
+            assert!(
+                plan.contains("hashed SubPlan") && !plan.contains("Anti Join"),
+                "expected the held trains in a hash, in the plan for {sql}:\n{plan}"
             );
         }
     }
