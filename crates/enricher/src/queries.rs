@@ -37,7 +37,8 @@ pub(crate) struct IncidentState {
     /// the aggregator ignores cleared incidents, and a reopen (cleared to
     /// uncleared) is published to `incident-text-changed` by the snapshot
     /// writers (`ds_store::incidents::reopened`), so the live text is
-    /// extracted then.
+    /// extracted then. Only its stated cause is read, without the LLM
+    /// (`main::store_closing_cause`).
     pub is_cleared: bool,
 }
 
@@ -251,6 +252,72 @@ pub(crate) async fn carry_forward_extraction(
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// One text an incident has had.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct TextVersion {
+    pub incident_id: String,
+    pub summary: String,
+    pub description: String,
+}
+
+/// Every distinct text the incidents have had, newest first within each, for
+/// `cause::last_stated`. `upsert_incidents` snapshots every version.
+pub(crate) async fn fetch_text_versions(
+    pool: &PgPool,
+    incident_ids: &[&str],
+) -> anyhow::Result<Vec<TextVersion>> {
+    Ok(sqlx::query_as(
+        "SELECT incident_id, summary, description FROM incident_history \
+         WHERE incident_id = ANY($1) \
+         GROUP BY incident_id, summary, description \
+         ORDER BY incident_id, MAX(recorded_at) DESC, MAX(id) DESC",
+    )
+    .bind(incident_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// One cause to store: `old` is the stored value it replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CauseChange {
+    pub incident_id: String,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    /// The summary and description `new` was read from. The write only lands
+    /// while they are still the incident's.
+    pub text: (String, String),
+}
+
+/// Stores the causes in one statement, each only if the row still holds
+/// `old` and the text it was read from, so a concurrent extraction wins.
+/// Only `extracted_category` changes: not `extracted_at` or the text hash.
+/// Returns the rows written.
+pub(crate) async fn write_causes(pool: &PgPool, changes: &[CauseChange]) -> anyhow::Result<u64> {
+    let ids: Vec<&str> = changes.iter().map(|c| c.incident_id.as_str()).collect();
+    let olds: Vec<Option<&str>> = changes.iter().map(|c| c.old.as_deref()).collect();
+    let news: Vec<Option<&str>> = changes.iter().map(|c| c.new.as_deref()).collect();
+    let (summaries, descriptions): (Vec<&str>, Vec<&str>) = changes
+        .iter()
+        .map(|c| (c.text.0.as_str(), c.text.1.as_str()))
+        .unzip();
+    let result = sqlx::query(
+        "UPDATE incidents AS i SET extracted_category = v.new \
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) \
+             AS v(incident_id, old, new, summary, description) \
+         WHERE i.incident_id = v.incident_id \
+           AND i.extracted_category IS NOT DISTINCT FROM v.old \
+           AND i.summary = v.summary AND i.description = v.description",
+    )
+    .bind(&ids)
+    .bind(&olds)
+    .bind(&news)
+    .bind(&summaries)
+    .bind(&descriptions)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 #[cfg(test)]

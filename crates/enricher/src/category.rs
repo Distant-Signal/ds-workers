@@ -15,9 +15,10 @@
 //! docs/enricher-category-backfill.md).
 //!
 //! The category is the incident's *cause*, whole-incident. The *effect* of
-//! each period is `impact_type`. Nothing outside the enricher reads
-//! `incidents.extracted_category` today (it is advisory, see
-//! docs/superpowers/specs/2026-09-01-disruption-impact-type-design.md).
+//! each period is `impact_type`. What is stored is the cause the text states
+//! (`cause.rs`); the model's reading is only counted against it. The api
+//! shows it, so a value here is a promise to passengers: see
+//! docs/enricher-causes.md before changing the set.
 
 /// Every category, in the order the prompt and schema list them.
 /// [`FALLBACK`] is last.

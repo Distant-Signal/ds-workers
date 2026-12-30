@@ -10,6 +10,8 @@ mod auth;
 mod batch;
 mod category;
 mod category_backfill;
+mod cause;
+mod cause_refill;
 mod checks;
 mod churn;
 mod combine;
@@ -78,6 +80,9 @@ async fn main() -> std::process::ExitCode {
         // categories stored before the fixed set (`category_backfill`,
         // docs/enricher-category-backfill.md).
         Some(arg) if arg == "normalise-categories" => return category_backfill::main().await,
+        // `enricher refill-causes ...`: rereads the stated cause of stored
+        // incidents (`cause_refill`, docs/enricher-causes.md).
+        Some(arg) if arg == "refill-causes" => return cause_refill::main().await,
         _ => {}
     }
     ds_runtime::logging::exit_code(run().await)
@@ -496,6 +501,11 @@ const ECHO_MISMATCHES_METRIC: &str = "enricher_adversarial_echo_mismatches_total
 const END_TIME_CHECKS_METRIC: &str = "enricher_end_time_checks_total";
 /// `enricher_period_year_checks_total{action}` ([`record_check_report`]).
 const YEAR_CHECKS_METRIC: &str = "enricher_period_year_checks_total";
+/// `enricher_cause_readings_total{outcome}` ([`settle_cause`]).
+const CAUSE_READINGS_METRIC: &str = "enricher_cause_readings_total";
+/// [`settle_cause`]'s `outcome` labels: the text's cause is the model's, the
+/// text overrules the model, or no version of the text states a cause.
+const CAUSE_OUTCOMES: [&str; 3] = ["agreed", "overruled", "unstated"];
 /// The calls the echo check re-asks.
 const ECHO_CALLS: [llm::LlmCall; 2] = [
     llm::LlmCall::ResolutionAdversarial,
@@ -511,6 +521,13 @@ fn register_check_metrics() {
         RAIL_REPLACEMENT_DOWNGRADES_METRIC
     ))
     .increment(0);
+    for outcome in CAUSE_OUTCOMES {
+        metrics::counter!(
+            ds_runtime::metrics::metric_name(CAUSE_READINGS_METRIC),
+            "outcome" => outcome
+        )
+        .increment(0);
+    }
     for call in ECHO_CALLS {
         for kind in combine::EchoMismatch::LABELS {
             for result in ECHO_RESULTS {
@@ -1026,7 +1043,7 @@ async fn preflight(enricher: &Enricher, incident_id: &str, path: latency::Path) 
     // never backed off. The reopen publish brings it back if RDM uncleared it.
     if state.is_cleared {
         tracing::info!(incident_id, "incident is cleared; skipping extraction");
-        return Preflight::Done(true);
+        return Preflight::Done(store_closing_cause(pool, incident_id, &state).await);
     }
     let text_hash = common::text_hash::text_hash(&state.summary, &state.description);
     // Churn measurement baseline (instrumentation only -- see `churn`'s
@@ -1149,6 +1166,120 @@ async fn preflight(enricher: &Enricher, incident_id: &str, path: latency::Path) 
         edit_class,
         text_seen_at,
     })
+}
+
+/// The last cause an incident's text stated: the current text's, or an
+/// earlier version's when the current one names none (`cause::last_stated`).
+async fn read_cause(
+    pool: &PgPool,
+    incident_id: &str,
+    summary: &str,
+    description: &str,
+) -> anyhow::Result<Option<cause::Stated>> {
+    let current = cause::stated(summary, description);
+    if current.is_some_and(|stated| !stated.is_vague()) {
+        return Ok(current);
+    }
+    let versions = queries::fetch_text_versions(pool, &[incident_id]).await?;
+    Ok(cause::last_stated(
+        current,
+        versions
+            .iter()
+            .filter_map(|v| cause::stated(&v.summary, &v.description)),
+    ))
+}
+
+/// A cleared incident's closing text can name its cause more exactly than the
+/// live text did ("a problem under investigation" becomes "a points
+/// failure"), so its stated cause is stored without an extraction. A closing
+/// text that names none keeps the last one stated; if no version states one,
+/// a stored cause is an old guess and becomes `other`. Returns whether to ack.
+async fn store_closing_cause(
+    pool: &PgPool,
+    incident_id: &str,
+    state: &queries::IncidentState,
+) -> bool {
+    let written = async {
+        let stated = read_cause(pool, incident_id, &state.summary, &state.description).await?;
+        let new = stated.map_or(category::FALLBACK, |s| s.category);
+        if state
+            .extracted_category
+            .as_deref()
+            .unwrap_or(category::FALLBACK)
+            == new
+        {
+            return Ok(0);
+        }
+        queries::write_causes(
+            pool,
+            &[queries::CauseChange {
+                incident_id: incident_id.to_owned(),
+                old: state.extracted_category.clone(),
+                new: Some(new.to_owned()),
+                text: (state.summary.clone(), state.description.clone()),
+            }],
+        )
+        .await
+    }
+    .await;
+    match written {
+        Ok(rows) => {
+            if rows > 0 {
+                tracing::info!(incident_id, "stored the closing text's cause");
+            }
+            true
+        }
+        Err(err) => {
+            tracing::error!(
+                error = format!("{err:#}"),
+                incident_id,
+                "failed to store the closing text's cause"
+            );
+            false
+        }
+    }
+}
+
+/// The category to store for an extraction: the cause the text states, never
+/// the model's own reading: the model sometimes names a cause no version of
+/// the text states, even "trespass" for "the emergency services are dealing
+/// with an incident". Where the text states none, the cause is unknown. The
+/// model's reading is logged and counted, to show a phrase the reader
+/// doesn't know yet.
+async fn settle_cause(
+    pool: &PgPool,
+    incident_id: &str,
+    summary: &str,
+    description: &str,
+    model: &str,
+) -> anyhow::Result<&'static str> {
+    let stated = retry_locally(WRITE_EXTRACTION_ATTEMPTS, WRITE_EXTRACTION_BACKOFF, || {
+        read_cause(pool, incident_id, summary, description)
+    })
+    .await?;
+    let category = stated.map_or(category::FALLBACK, |s| s.category);
+    let outcome = if category == model {
+        "agreed"
+    } else if stated.is_some() {
+        "overruled"
+    } else {
+        "unstated"
+    };
+    if category != model {
+        tracing::info!(
+            incident_id,
+            model,
+            stored = category,
+            outcome,
+            "cause read from the text"
+        );
+    }
+    metrics::counter!(
+        ds_runtime::metrics::metric_name(CAUSE_READINGS_METRIC),
+        "outcome" => outcome
+    )
+    .increment(1);
+    Ok(category)
 }
 
 /// The latency metric's start (see `latency`): the current text's
@@ -1353,6 +1484,19 @@ async fn finish_extraction(
         return false;
     };
 
+    let category =
+        match settle_cause(pool, incident_id, summary, description, &primary.category).await {
+            Ok(category) => category,
+            Err(err) => {
+                tracing::error!(
+                    error = format!("{err:#}"),
+                    incident_id,
+                    "failed to read the incident's earlier texts"
+                );
+                return false;
+            }
+        };
+
     // Compared before the write (cheap, pure, panic-free) but only
     // reported once the write has actually landed, so a stale-result
     // discard below is never counted as a re-run.
@@ -1360,7 +1504,7 @@ async fn finish_extraction(
         churn::compare(
             baseline.category.as_deref(),
             &baseline.periods,
-            &primary.category,
+            category,
             &periods,
         )
     });
@@ -1373,7 +1517,7 @@ async fn finish_extraction(
         queries::write_extraction(
             pool,
             incident_id,
-            &primary.category,
+            category,
             &periods,
             model_version,
             text_hash,
@@ -2733,6 +2877,81 @@ mod tests {
 
         cleanup_incident(&pool, done).await;
         cleanup_incident(&pool, busy).await;
+    }
+
+    /// The stored cause is the text's, not the model's (the mock always says
+    /// `signal_failure`): overruled by a stated cause, `other` where no
+    /// version states one, kept from the last version that did, and
+    /// corrected by the closing text without an LLM call.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `cargo test -p enricher stored_cause -- --ignored --test-threads=1`"]
+    async fn the_stored_cause_is_the_one_the_text_states() {
+        let pool = test_pool().await;
+        let server = MockServer::start().await;
+        mount_flat_extraction(&server).await;
+        let enricher = test_enricher(pool.clone(), &server, "test-model@periods-v2", false);
+        let id = "TEST-ENRICHER-STORED-CAUSE-1";
+        let stored = async || -> Option<String> {
+            sqlx::query_scalar("SELECT extracted_category FROM incidents WHERE incident_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let update = async |description: &str, cleared: bool| {
+            sqlx::query(
+                "UPDATE incidents SET description = $2, is_cleared = $3 WHERE incident_id = $1",
+            )
+            .bind(id)
+            .bind(description)
+            .bind(cleared)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO incident_history (incident_id, summary, description, operators, \
+                     affected_stations, is_planned, priority, is_cleared) \
+                 SELECT incident_id, summary, description, operators, affected_stations, \
+                     is_planned, priority, is_cleared FROM incidents WHERE incident_id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert!(process_incident(&enricher, id, latency::Path::Stream).await);
+        };
+
+        seed_incident(&pool, id, "Disruption at Ambridge", "Lines are blocked.").await;
+        assert!(process_incident(&enricher, id, latency::Path::Stream).await);
+        assert_eq!(stored().await.as_deref(), Some("other"));
+
+        update("A person has been hit by a train.", false).await;
+        assert_eq!(stored().await.as_deref(), Some("person_hit_by_train"));
+
+        update("The emergency services have finished their work.", false).await;
+        assert_eq!(stored().await.as_deref(), Some("person_hit_by_train"));
+
+        let calls = server.received_requests().await.unwrap().len();
+        update("This has now ended.", true).await;
+        assert_eq!(stored().await.as_deref(), Some("person_hit_by_train"));
+        update("Disruption caused by a broken down train has ended.", true).await;
+        assert_eq!(stored().await.as_deref(), Some("train_fault"));
+        cleanup_incident(&pool, id).await;
+
+        // A guess no version supports goes when the closing text is read.
+        seed_incident(&pool, id, "Disruption at Ambridge", "This has now ended.").await;
+        sqlx::query(
+            "UPDATE incidents SET is_cleared = true, extracted_category = 'trespass' \
+             WHERE incident_id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(process_incident(&enricher, id, latency::Path::Stream).await);
+        assert_eq!(stored().await.as_deref(), Some("other"));
+        assert_eq!(server.received_requests().await.unwrap().len(), calls);
+        cleanup_incident(&pool, id).await;
     }
 
     /// Carry-forward end to end: a semantic no-op text change makes 0 LLM
