@@ -146,13 +146,20 @@ retention to have removed the rows, that have no `schedule_services` row
 (`kind="schedule_services"`), no `schedule_destination_departures` row
 (`schedule_departures`), neither `trains.calling_points` nor a
 `schedule_calling_points_full` row (`calling_points`) or no
-`train_current_state` row (`current_state`). `kind="train"` covers every
-version of a journey: trains from 2027-01-12 on, when the hold covered earlier
-versions (DS-1371), whose `trains` row is gone. The other kinds leave out a
-train that only an earlier version has: one cancelled in the timetable before
-it ran has no schedule rows and maybe no live state, without any loss.
-`train` can miss a night train, whose leg can be dated a day after it. All zero
-while the pin works; the retention run also logs an ERROR per non-zero kind.
+`train_current_state` row although they have movements (`current_state`).
+
+A train cancelled in the timetable has no schedule rows either: a cancelled
+schedule is never published, and nothing records why it went. So a train with no
+row in any of the three schedule tables, no movement and no Darwin service that
+still makes a call is taken as cancelled, not lost. A train with any of those
+lost the rest, and counts. A loss of all three at once is missed for a train with
+no movement that Darwin doesn't have running (a bus, or one cancelled on the day).
+
+`kind="train"` covers every version of a journey: trains from 2027-01-12 on, when
+the hold covered earlier versions (DS-1371), whose `trains` row is gone. The
+other kinds cover current legs only. `train` can miss a night train, whose leg
+can be dated a day after it. All zero while the pin works; the retention run also
+logs an ERROR per non-zero kind.
 
 `distant_signal_aggregator_bound_legs_without_train{state}` (gauge) counts the
 other way a leg can lose data: the train legs of journeys still kept whose

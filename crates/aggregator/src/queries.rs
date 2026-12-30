@@ -1722,7 +1722,7 @@ pub(crate) struct PinnedTrainGaps {
     pub schedule_departures: i64,
     /// No `schedule_calling_points_full` row and no `trains.calling_points`.
     pub calling_points: i64,
-    /// No `train_current_state` row.
+    /// No `train_current_state` row, though it has movements.
     pub current_state: i64,
     /// No `trains` row at all, for a train in any version of a journey.
     pub train: i64,
@@ -1738,11 +1738,21 @@ pub(crate) struct PinnedTrainGaps {
 /// lose. It is a loss alarm, not a repair. One scan of the legs' trains
 /// (the `pinned` set) with an index probe per train and kind.
 ///
+/// **Cancelled in the timetable.** A cancelled schedule is never published, so
+/// the next publish takes such a train's rows out of all three schedule tables,
+/// and nothing records why. It is told from a loss by what else is missing: it
+/// never ran, so it has no movements, and Darwin has no service for it that
+/// still makes a call. A train with none of the five is left out of the
+/// schedule kinds. One with any of them lost the rest, and counts. So a loss of
+/// all three at once is missed for a train with no movement that Darwin doesn't
+/// have running (a bus, or one cancelled on the day).
+///
+/// **Never reported.** Movements and `train_current_state` are written together
+/// and deleted only with the `trains` row, so a train with neither lost
+/// nothing: it was cancelled, or is a bus, which TRUST never reports.
+///
 /// `train` alone also covers earlier versions: the trains of any version, from
-/// `version_since` ([`version_pin_shipped_date`]) on, with no `trains` row. The
-/// other kinds leave out a train only an earlier version has. It was often
-/// cancelled, and one cancelled in the timetable before it ran has no schedule
-/// rows and maybe no live state, without any loss.
+/// `version_since` ([`version_pin_shipped_date`]) on, with no `trains` row.
 ///
 /// `train` can miss a loss. Once a night train's row is gone, the view has only
 /// its leg's date, which can be a day late, and the next night's run may have a
@@ -1772,19 +1782,40 @@ pub(crate) async fn pinned_train_gaps(
              WHERE t.service_date >= CURRENT_DATE - ($4 || ' days')::interval \
                AND t.service_date >= $5 \
                AND t.destination_crs IS NOT NULL \
-               AND t.train_uid NOT LIKE 'ie:%') \
+               AND t.train_uid NOT LIKE 'ie:%'), \
+         held AS MATERIALIZED ( \
+             SELECT p.*, \
+                    EXISTS (SELECT 1 FROM schedule_services s \
+                            WHERE s.service_date = p.service_date AND s.uid = p.train_uid) \
+                        AS has_service, \
+                    EXISTS (SELECT 1 FROM schedule_destination_departures d \
+                            WHERE d.service_date = p.service_date AND d.train_uid = p.train_uid) \
+                        AS has_departures, \
+                    EXISTS (SELECT 1 FROM schedule_calling_points_full c \
+                            WHERE c.service_date = p.service_date AND c.uid = p.train_uid) \
+                        AS has_full_calls, \
+                    EXISTS (SELECT 1 FROM train_movement_events m WHERE m.trains_id = p.id) \
+                        AS has_movements, \
+                    EXISTS (SELECT 1 FROM darwin_services ds \
+                            JOIN darwin_calls dc ON dc.rid = ds.rid \
+                            WHERE ds.uid = p.train_uid AND ds.ssd = p.service_date \
+                              AND NOT ds.is_deleted AND NOT dc.is_cancelled) \
+                        AS has_darwin \
+             FROM pinned p), \
+         judged AS ( \
+             SELECT h.*, \
+                    (has_service OR has_departures OR has_full_calls \
+                     OR has_movements OR has_darwin) AS ran \
+             FROM held h) \
          SELECT \
            COUNT(*) FILTER (WHERE p.service_date < CURRENT_DATE - ($1 || ' days')::interval \
-              AND NOT EXISTS (SELECT 1 FROM schedule_services s \
-                              WHERE s.service_date = p.service_date AND s.uid = p.train_uid)), \
+              AND p.ran AND NOT p.has_service), \
            COUNT(*) FILTER (WHERE p.service_date < CURRENT_DATE - ($2 || ' days')::interval \
-              AND NOT EXISTS (SELECT 1 FROM schedule_destination_departures d \
-                              WHERE d.service_date = p.service_date AND d.train_uid = p.train_uid)), \
+              AND p.ran AND NOT p.has_departures), \
            COUNT(*) FILTER (WHERE p.service_date < CURRENT_DATE - ($2 || ' days')::interval \
-              AND NOT p.has_calling_points \
-              AND NOT EXISTS (SELECT 1 FROM schedule_calling_points_full c \
-                              WHERE c.service_date = p.service_date AND c.uid = p.train_uid)), \
+              AND p.ran AND NOT p.has_calling_points AND NOT p.has_full_calls), \
            COUNT(*) FILTER (WHERE p.service_date < CURRENT_DATE - ($3 || ' days')::interval \
+              AND p.has_movements \
               AND NOT EXISTS (SELECT 1 FROM train_current_state cs WHERE cs.trains_id = p.id)), \
            (SELECT COUNT(*) FROM journey_version_trains v \
              WHERE v.service_date >= CURRENT_DATE - ($4 || ' days')::interval \
@@ -1792,7 +1823,7 @@ pub(crate) async fn pinned_train_gaps(
                AND NOT EXISTS (SELECT 1 FROM trains t \
                                WHERE t.train_uid = v.train_uid \
                                  AND t.service_date = v.service_date)) \
-         FROM pinned p",
+         FROM judged p",
     )
     .bind(services_retention_days.to_string())
     .bind(derived_retention_days.to_string())
@@ -7113,6 +7144,19 @@ mod tests {
         cleanup_leg_on_train(&pool, "PINROWS").await;
     }
 
+    /// One movement of the train and nothing else: it ran.
+    async fn seed_movement(pool: &PgPool, trains_id: i64) {
+        sqlx::query(
+            "INSERT INTO train_movement_events (trains_id, event_type, msg_type, dedup_key, raw_body) \
+             VALUES ($1, 'departure', '0003', $2, '{}'::jsonb)",
+        )
+        .bind(trains_id)
+        .bind(format!("TEST-RAN-{trains_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// Turns the seeded journey's current train into one only an earlier
     /// version has, as a replacement does: a version names it, and its leg and
     /// subscription go. The version's leg is dated the day after the train, as
@@ -7233,47 +7277,175 @@ mod tests {
         cleanup_leg_on_train(&pool, "VERGAPS").await;
     }
 
-    /// DS-1371: a train cancelled in the timetable before it ran has no
-    /// schedule rows left and no live state, and is a common reason to change a
-    /// journey. The loss gauge does not count it once only an earlier version
-    /// has it.
+    /// DS-1371: the older kinds of the loss gauge cover current legs only: a
+    /// train counted while a leg is bound to it is not once only an earlier
+    /// version has it.
     #[tokio::test]
     #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
-                pinned_train_gaps_ignores_a_replaced_train_cancelled_in_the_timetable -- --ignored --test-threads=1`"]
-    async fn pinned_train_gaps_ignores_a_replaced_train_cancelled_in_the_timetable() {
+                pinned_train_gaps_ignores_a_replaced_trains_rows -- --ignored --test-threads=1`"]
+    async fn pinned_train_gaps_ignores_a_replaced_trains_rows() {
         let database_url =
             std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
         let pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
-        let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
-        let count = async || {
-            pinned_train_gaps(&pool, 90, 8, 90, 600, since, since)
-                .await
-                .unwrap()
-        };
-        let (uid, rid) = ("TEST-SNAPSHOT-GUARD-CANCELLED", "TESTPINCANCELLED");
-        cleanup_leg_on_train(&pool, "CANCELLED").await;
-        clear_pinnable_rows(&pool, uid, rid).await;
-        let none = count().await;
+        let (trains_id, sub_id, journey_id, none) = seed_matched_train(&pool, "REPLACED").await;
+        seed_movement(&pool, trains_id).await;
+        assert_eq!(
+            gaps_since_2000(&pool).await,
+            more_gaps(none, 1, 1, 1, 1),
+            "while a leg is bound to it"
+        );
 
-        let (trains_id, sub_id, journey_id) = seed_leg_on_train(&pool, "CANCELLED", 400).await;
-        // Schedule-matched, so the gauge would count it as a current leg's.
+        replace_train(&pool, journey_id, trains_id, sub_id).await;
+        assert_eq!(
+            gaps_since_2000(&pool).await,
+            none,
+            "once only an earlier version has it"
+        );
+        cleanup_leg_on_train(&pool, "REPLACED").await;
+    }
+
+    /// The train of a current leg, matched to the timetable, 400 days old and
+    /// with no other row; and the gaps there were before it.
+    async fn seed_matched_train(pool: &PgPool, tag: &str) -> (i64, i64, i64, PinnedTrainGaps) {
+        cleanup_leg_on_train(pool, tag).await;
+        clear_pinnable_rows(
+            pool,
+            &format!("TEST-SNAPSHOT-GUARD-{tag}"),
+            &format!("TESTPIN{tag}"),
+        )
+        .await;
+        let none = gaps_since_2000(pool).await;
+        let (trains_id, sub_id, journey_id) = seed_leg_on_train(pool, tag, 400).await;
         sqlx::query("UPDATE trains SET destination_crs = 'MAN' WHERE id = $1")
             .bind(trains_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        (trains_id, sub_id, journey_id, none)
+    }
+
+    async fn gaps_since_2000(pool: &PgPool) -> PinnedTrainGaps {
+        let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+        pinned_train_gaps(pool, 90, 8, 90, 600, since, since)
+            .await
+            .unwrap()
+    }
+
+    /// `none` plus this many trains without a service, departures, calling
+    /// points and live state.
+    fn more_gaps(
+        none: PinnedTrainGaps,
+        services: i64,
+        departures: i64,
+        calls: i64,
+        state: i64,
+    ) -> PinnedTrainGaps {
+        PinnedTrainGaps {
+            schedule_services: none.schedule_services + services,
+            schedule_departures: none.schedule_departures + departures,
+            calling_points: none.calling_points + calls,
+            current_state: none.current_state + state,
+            train: none.train,
+        }
+    }
+
+    /// DS-1371: someone who leaves a journey on a train that was cancelled in
+    /// the timetable does not set off the loss alarm; any sign that the train
+    /// ran, or part of its schedule left, makes the rest a loss.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
+                pinned_train_gaps_tells_a_timetable_cancellation_from_a_loss -- --ignored --test-threads=1`"]
+    async fn pinned_train_gaps_tells_a_timetable_cancellation_from_a_loss() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
+        let (uid, rid) = ("TEST-SNAPSHOT-GUARD-CANCELLED", "TESTPINCANCELLED");
+        let date = Utc::now().date_naive() - chrono::Duration::days(400);
+        let (trains_id, _, _, none) = seed_matched_train(&pool, "CANCELLED").await;
+        assert_eq!(gaps_since_2000(&pool).await, none, "nothing: cancelled");
+
+        // Darwin had it, then deleted it or cancelled every call.
+        seed_pinnable_rows(&pool, uid, date, rid).await;
+        for table in ["schedule_services", "schedule_calling_points_full"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE uid = $1"))
+                .bind(uid)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM schedule_destination_departures WHERE train_uid = $1")
+            .bind(uid)
             .execute(&pool)
             .await
             .unwrap();
-        let bound = PinnedTrainGaps {
-            schedule_services: none.schedule_services + 1,
-            schedule_departures: none.schedule_departures + 1,
-            calling_points: none.calling_points + 1,
-            current_state: none.current_state + 1,
-            train: none.train,
-        };
-        assert_eq!(count().await, bound, "while a leg is bound to it");
+        let schedule_lost = more_gaps(none, 1, 1, 1, 0);
+        for (sql, expected, why) in [
+            (
+                "UPDATE darwin_calls SET is_cancelled = TRUE WHERE rid = $1",
+                none,
+                "Darwin cancelled every call",
+            ),
+            (
+                "UPDATE darwin_calls SET is_cancelled = FALSE WHERE rid = $1",
+                schedule_lost,
+                "Darwin has it running",
+            ),
+            (
+                "UPDATE darwin_services SET is_deleted = TRUE WHERE rid = $1",
+                none,
+                "Darwin deleted it",
+            ),
+        ] {
+            sqlx::query(sql).bind(rid).execute(&pool).await.unwrap();
+            assert_eq!(gaps_since_2000(&pool).await, expected, "{why}");
+        }
 
-        replace_train(&pool, journey_id, trains_id, sub_id).await;
-        assert_eq!(count().await, none, "once only an earlier version has it");
+        sqlx::query(
+            "INSERT INTO schedule_services (service_date, uid, mode, stp) \
+             VALUES ($1, $2, 'train', 'P')",
+        )
+        .bind(date)
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            gaps_since_2000(&pool).await,
+            more_gaps(none, 0, 1, 1, 0),
+            "part of its schedule is left, so the rest was lost"
+        );
+        sqlx::query("DELETE FROM schedule_services WHERE uid = $1")
+            .bind(uid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        seed_movement(&pool, trains_id).await;
+        assert_eq!(
+            gaps_since_2000(&pool).await,
+            more_gaps(none, 1, 1, 1, 1),
+            "it moved"
+        );
+
+        clear_pinnable_rows(&pool, uid, rid).await;
         cleanup_leg_on_train(&pool, "CANCELLED").await;
+    }
+
+    /// DS-1371: a bus has its schedule rows, and never a movement or live
+    /// state, as TRUST reports trains only.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with `DATABASE_URL=... cargo test -p aggregator \
+                pinned_train_gaps_expects_no_live_state_of_a_bus -- --ignored --test-threads=1`"]
+    async fn pinned_train_gaps_expects_no_live_state_of_a_bus() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+        let pool = PgPoolOptions::new().connect(&database_url).await.unwrap();
+        let (uid, rid) = ("TEST-SNAPSHOT-GUARD-BUS", "TESTPINBUS");
+        let date = Utc::now().date_naive() - chrono::Duration::days(400);
+        let (_, _, _, none) = seed_matched_train(&pool, "BUS").await;
+        seed_pinnable_rows(&pool, uid, date, rid).await;
+        assert_eq!(gaps_since_2000(&pool).await, none);
+        clear_pinnable_rows(&pool, uid, rid).await;
+        cleanup_leg_on_train(&pool, "BUS").await;
     }
 
     /// DS-1361: a board of a train in no version of any journey stays for 14
@@ -7445,6 +7617,7 @@ mod tests {
             .await
             .unwrap();
         clear_pinnable_rows(&pool, uid, "TESTPINGAPS").await;
+        seed_movement(&pool, trains_id).await;
         let since = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
         let count = async |pool: &PgPool| {
             pinned_train_gaps(pool, 90, 8, 90, 600, since, since)
