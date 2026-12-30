@@ -77,8 +77,14 @@ to that train and service date, past their own windows:
 | `schedule_calling_points_full` | `(service_date, uid)` | 8 days | booked stops and platforms, when `trains.calling_points` is empty | about 20 to 60 rows, a few KB |
 | `schedule_turnarounds` | `(service_date, uid)` | 8 days | the previous working's platform and times | 1 row |
 | `schedule_associations` | the main or the associated `(service_date, uid)` | 8 days | joins and divides | 0 to 4 rows |
-| `darwin_services`, `darwin_calls`, `darwin_associations` | RID, from `darwin_services (uid, ssd)` | 2 days past the start date | forecast times, platform changes and their confirmed flags, cancellations | 1 service, about 20 to 80 calls (about 200 bytes each), under 20 KB |
-| `tracked_stop_boards`, `tracked_stop_arrival_boards` | `(train_uid, service_date)` | 24 hours from the last poll; held to at most 300 days from the row's own `polled_at` (licence cap, below) | the station board last polled for each of the train's stops | one row per stop with a JSON board, about 2 to 20 KB each, so up to a few hundred KB |
+| `darwin_services`, `darwin_calls`, `darwin_associations` | RID, from `darwin_services (uid, ssd)` | 14 days past the start date | forecast times, platform changes and their confirmed flags, cancellations | 1 service, about 20 to 80 calls (about 200 bytes each), under 20 KB |
+| `tracked_stop_boards`, `tracked_stop_arrival_boards` | `(train_uid, service_date)` | 14 days from the last poll; held to at most 300 days from the row's own `polled_at` (licence cap, below) | the station board last polled for each of the train's stops | one row per stop with a JSON board, about 2 to 20 KB each, so up to a few hundred KB |
+
+The Darwin and board windows are 14 days for every train, not only for pinned
+ones (DS-1361). A train swapped out of a journey is on no current leg, so the
+pin doesn't hold its rows, and they are the evidence for the journey's earlier
+versions. This stays until a rule that also pins the trains of earlier
+versions replaces it (DS-1360).
 
 **Boards are capped at 300 days (decision of 2026-11-22, DS-638).** The two
 board tables are LDBWS-derived (ds-core: `tracked_stop_arrival_boards` is the
@@ -93,7 +99,7 @@ from `polled_at`, the capture time of the board (not the service date, which
 can be earlier than the last poll), and is a separate bound,
 `LDBWS_PINNED_BOARDS_MAX_DAYS` (default 300, so no chart value is needed). A
 larger value is refused at startup, because the ceiling is a licence rule, not
-a tuning knob; 0 holds no board past the ordinary 24-hour rule. Every other
+a tuning knob; 0 holds no board past the ordinary 14-day rule. Every other
 pinned table keeps the 600-day bound above: `schedule_*` is the CIF timetable
 and `darwin_*` is the Darwin Push Port feed, and neither is LDBWS data. This
 repository states no licence ceiling for either feed.
@@ -118,7 +124,7 @@ after this ships deletes nothing more than before, so there is no bulk write
 (until the storage migration the node's kubelet eviction threshold is 5%
 free, but the pin only adds the few KB above per bound train, never a whole
 day). The pin keeps what exists: a row that was already pruned, or never
-recorded (a Darwin call for a train bound after its start date plus two days,
+recorded (a Darwin call for a train bound more than 14 days after its start date,
 a board for a stop the train had already passed), is not recovered. The pin
 ends with the journey hold: when the journey (so the leg) is deleted or the
 bound passes, the rows go on the next run by the ordinary rule. These tables

@@ -337,7 +337,7 @@ pub(crate) struct Config {
     /// 300-day ceiling applies to every copy of LDBWS data, so a value above
     /// 300 is refused at startup. A pinned board polled more than this many
     /// days ago is deleted by the next retention run; 0 turns the hold off
-    /// for the boards (the ordinary 24-hour rule). Decision of 2026-11-22
+    /// for the boards (the ordinary 14-day rule). Decision of 2026-11-22
     /// (DS-638); docs/cold-archive.md, "Pinned schedule, Darwin and board rows".
     #[arg(long, env, default_value_t = 300, value_parser = ldbws_ceiling_retention)]
     pub ldbws_pinned_boards_max_days: i64,
