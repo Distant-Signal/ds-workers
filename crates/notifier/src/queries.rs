@@ -2589,11 +2589,8 @@ pub(crate) struct CommitCheckLeg {
     /// 3, `journeys.regular_plan_status`): `pending`, `suggested`,
     /// `committed` or `no_service`; `None` when it never planned it.
     pub regular_plan_status: Option<String>,
-    /// The sweep's `no_service` isn't about every train there: the owner added,
-    /// edited or deleted a leg of the day (the api's `regular_plan.ownerEdits`),
-    /// so it only planned what is left, or the day has had a break, so it only
-    /// took off a withdrawn train.
-    pub plans_the_rest: bool,
+    /// Another train of the journey is picked, so this leg is the rest of it.
+    pub other_train_picked: bool,
     /// Why the sweep chose its suggestion: `usual`, `same_operator` or
     /// `best` (the usual train doesn't run that day).
     pub plan_reason: Option<String>,
@@ -2652,9 +2649,9 @@ fn commit_check_legs_sql(filter: &str) -> String {
                 (CASE WHEN dov.template_id IS NOT NULL THEN dov.usual_itinerary IS NOT NULL \
                       ELSE jt.usual_itinerary IS NOT NULL END) AS has_usual_itinerary, \
                 j.regular_plan_status, \
-                (COALESCE(j.regular_plan ? 'ownerEdits', FALSE) \
-                 OR EXISTS (SELECT 1 FROM journey_breaks b WHERE b.journey_id = j.id)) \
-                    AS plans_the_rest, \
+                EXISTS (SELECT 1 FROM journey_legs ol \
+                        WHERE ol.journey_id = j.id AND ol.kind = 'train' \
+                          AND ol.match_mode <> 'unmatched') AS other_train_picked, \
                 j.regular_plan->>'reason' AS plan_reason, \
                 (j.regular_plan->'choice'->>'departure')::timestamptz AS plan_departure, \
                 plb.leave_by_at AS plan_leave_by, plb.departure AS plan_leave_by_departure \
