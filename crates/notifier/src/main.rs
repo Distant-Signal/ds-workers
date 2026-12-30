@@ -1550,10 +1550,17 @@ async fn enqueue_needs_attention(
 /// it looks for a train for itself. The api's plan sweep says `no_service` for a
 /// regular journey also when trains still run: it only took off a withdrawn one,
 /// the others have left or are cancelled, or none goes with the owner's edits.
-/// Nothing stored says which, so the text claims nothing about trains.
+/// So the text says that there are no trains only when the sweep does
+/// (`CommitCheckLeg::no_trains`).
 fn needs_attention_body(route: &str, leg: &queries::CommitCheckLeg) -> String {
     if leg.regular_plan_status.as_deref() != Some("no_service") {
         return format!("No {route} service was found for today within your usual window.");
+    }
+    if !leg.other_train_picked
+        && let Some(none) = leg.no_trains()
+        && let Some(text) = no_trains_body(leg, &none)
+    {
+        return text;
     }
     let what = if leg.other_train_picked {
         "the rest of your journey"
@@ -1561,6 +1568,45 @@ fn needs_attention_body(route: &str, leg: &queries::CommitCheckLeg) -> String {
         "your journey"
     };
     format!("We couldn't plan {what} today. Tap to pick a train for {route}.")
+}
+
+/// [`needs_attention_body`] when the timetable has no train for the regular
+/// journey, with the time it was looked for and any other limit of the search:
+/// trains may run at another time or another way. `None` for a target unknown
+/// here, or when the regular journey's stations have changed since.
+fn no_trains_body(leg: &queries::CommitCheckLeg, none: &queries::NoTrains) -> Option<String> {
+    let searched = |station: Option<&str>, crs: &str| {
+        station.is_some_and(|station| station.eq_ignore_ascii_case(crs))
+    };
+    if !searched(leg.template_origin_crs.as_deref(), &none.origin_crs)
+        || !searched(
+            leg.template_destination_crs.as_deref(),
+            &none.destination_crs,
+        )
+    {
+        return None;
+    }
+    let route = push_route(
+        leg.template_origin_crs.as_deref(),
+        leg.template_origin_name.as_deref(),
+        leg.template_destination_crs.as_deref(),
+        leg.template_destination_name.as_deref(),
+    )?;
+    let when = match none.target_kind.as_str() {
+        "arrive_by" => "arrive by",
+        "depart_after" => "leave after",
+        _ => return None,
+    };
+    let time = none.target_time.format("%H:%M");
+    let limits = if none.limited {
+        " We kept to your route and operator choices."
+    } else {
+        ""
+    };
+    Some(format!(
+        "We found no trains from {route} today that {when} {time}.{limits} Tap to see your \
+         journey."
+    ))
 }
 
 /// Stage 2b of [`run_template_sweep_cycle`] (regular journeys phase 3,
@@ -3423,6 +3469,11 @@ mod sweep_cycle_tests {
             notify_attention: true,
             has_usual_itinerary: true,
             regular_plan_status: status.map(str::to_string),
+            plan_no_trains: None,
+            template_origin_crs: Some("WOK".to_string()),
+            template_destination_crs: Some("WAT".to_string()),
+            template_origin_name: Some("Woking".to_string()),
+            template_destination_name: Some("London Waterloo".to_string()),
             other_train_picked: false,
             plan_reason: reason.map(str::to_string),
             plan_departure: departure.map(|d| d.parse().unwrap()),
@@ -3522,6 +3573,52 @@ mod sweep_cycle_tests {
             needs_attention_body(route, &leg),
             "We couldn't plan the rest of your journey today. Tap to pick a train for Woking to \
              London Waterloo."
+        );
+    }
+
+    /// With the sweep's word for it, the push says that there are no trains, and
+    /// what was looked for; an unknown or missing reason leaves the text as it is.
+    #[test]
+    fn needs_attention_says_there_is_no_train_when_the_sweep_does() {
+        let body = |reason: serde_json::Value, other_train_picked: bool| {
+            let leg = queries::CommitCheckLeg {
+                plan_no_trains: Some(sqlx::types::Json(reason)),
+                other_train_picked,
+                ..reminder_leg(Some("no_service"), None, None)
+            };
+            needs_attention_body("Woking to Clapham Junction", &leg)
+        };
+        let reason = |kind: &str, limited: bool| {
+            serde_json::json!({"originCrs": "WOK", "destinationCrs": "WAT", "targetKind": kind,
+                               "targetTime": "09:00:00", "limited": limited})
+        };
+        let mut elsewhere = reason("arrive_by", false);
+        elsewhere["destinationCrs"] = "VIC".into();
+        assert_eq!(
+            body(reason("arrive_by", false), false),
+            "We found no trains from Woking to London Waterloo today that arrive by 09:00. Tap to \
+             see your journey."
+        );
+        assert_eq!(
+            body(reason("depart_after", true), false),
+            "We found no trains from Woking to London Waterloo today that leave after 09:00. \
+             We kept to your route and operator choices. Tap to see your journey."
+        );
+        let neutral = "We couldn't plan your journey today. Tap to pick a train for Woking to \
+                       Clapham Junction.";
+        for unknown in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!("later"),
+            reason("pass_at", false),
+            elsewhere,
+        ] {
+            assert_eq!(body(unknown.clone(), false), neutral, "{unknown}");
+        }
+        assert_eq!(
+            body(reason("arrive_by", false), true),
+            "We couldn't plan the rest of your journey today. Tap to pick a train for Woking to \
+             Clapham Junction."
         );
     }
 
@@ -4160,6 +4257,35 @@ mod sweep_cycle_tests {
                 .expect("the day's leg");
             needs_attention_body("Reading to Woking", leg)
         };
+        assert_eq!(
+            text().await,
+            "We couldn't plan your journey today. Tap to pick a train for Reading to Woking."
+        );
+        // The api's word that the timetable has no train.
+        let no_trains = async |reason: &str| {
+            sqlx::query(
+                "UPDATE journeys SET regular_plan = jsonb_build_object('noTrains', $2::jsonb) \
+                 WHERE id = $1",
+            )
+            .bind(journey_id)
+            .bind(reason)
+            .execute(&pool)
+            .await
+            .expect("store the reason");
+        };
+        no_trains(
+            r#"{"originCrs": "RDG", "destinationCrs": "WOK",
+                "targetKind": "arrive_by", "targetTime": "09:00:00",
+                "limited": false}"#,
+        )
+        .await;
+        let said = text().await;
+        assert!(said.starts_with("We found no trains from "), "{said}");
+        assert!(
+            said.ends_with(" today that arrive by 09:00. Tap to see your journey."),
+            "{said}"
+        );
+        no_trains("null").await;
         assert_eq!(
             text().await,
             "We couldn't plan your journey today. Tap to pick a train for Reading to Woking."
